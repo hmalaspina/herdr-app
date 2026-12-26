@@ -26,6 +26,15 @@
 //!   Expiry is a f64 in the Cocoa epoch (seconds since 2001-01-01; 0 =
 //!   session cookie). The format records no SameSite policy.
 //!
+//! [`ImportOptions::from`] overrides the browser's base directory with a
+//! copy of the profile folder placed anywhere (the real browser folders can
+//! be unreadable for an unsigned dev binary — macOS TCC): Firefox treats it
+//! as the profile directory itself when it holds `cookies.sqlite`, otherwise
+//! as the base directory `profiles.ini` discovery runs in; Chrome treats it
+//! as the profile directory itself when it holds `Network/Cookies` or
+//! `Cookies`, otherwise as the base directory; Safari takes the directory
+//! holding `Cookies.binarycookies` or the file itself.
+//!
 //! Every store is **copied to a temporary directory** (with its `-wal`/`-shm`
 //! sidecars) before it is opened: Chrome locks its store while running and
 //! Firefox keeps recent writes in the WAL (research-cookies.md §4). Expired
@@ -67,6 +76,17 @@ pub struct ImportOptions {
     /// `example.com`. `None` imports every cookie; `Some(vec![])` imports
     /// none.
     pub domains: Option<Vec<String>>,
+    /// Read from a copy of the browser's folder at this path instead of the
+    /// real browser directory (which macOS TCC can block for an unsigned
+    /// binary). Firefox: the profile directory itself when `<from>` holds
+    /// `cookies.sqlite`, otherwise the base directory `profiles.ini`
+    /// discovery runs in (`profile` still applies). Chrome: the profile
+    /// directory itself when `<from>` holds `Network/Cookies` or `Cookies`,
+    /// otherwise the base directory (`profile` still applies); Keychain
+    /// decryption is unchanged. Safari: the directory holding
+    /// `Cookies.binarycookies`, or the file path itself. `None` reads the
+    /// real browser directory, exactly as before.
+    pub from: Option<String>,
 }
 
 /// Reads the session cookies `opts` selects from the browser store.
@@ -138,7 +158,7 @@ mod platform {
         let cookies = match opts.browser {
             Browser::Firefox => firefox_read(home, opts)?,
             Browser::Chrome => chrome_read(home, opts)?,
-            Browser::Safari => safari_read(home)?,
+            Browser::Safari => safari_read(home, opts)?,
         };
         Ok(filter_cookies(cookies, opts.domains.as_deref(), now_unix))
     }
@@ -255,15 +275,30 @@ mod platform {
         pub(super) is_default: bool,
     }
 
-    /// `~/Library/Application Support/Firefox`: profiles from
-    /// `profiles.ini`, cookies from the selected profile's
-    /// `cookies.sqlite` (plaintext, research-cookies.md §1).
+    /// The Firefox base directory: `opts.from` when given (a copy of the
+    /// browser folder anywhere), else `~/Library/Application Support/Firefox`.
+    fn firefox_base(home: &Path, opts: &ImportOptions) -> PathBuf {
+        match opts.from.as_deref() {
+            Some(from) => PathBuf::from(from),
+            None => home.join("Library").join("Application Support").join("Firefox"),
+        }
+    }
+
+    /// `~/Library/Application Support/Firefox` (or `opts.from`): profiles
+    /// from `profiles.ini`, cookies from the selected profile's
+    /// `cookies.sqlite` (plaintext, research-cookies.md §1). A `from`
+    /// directory that itself holds `cookies.sqlite` is the profile directory
+    /// and skips `profiles.ini` discovery.
     pub(super) fn firefox_read(home: &Path, opts: &ImportOptions) -> Result<Vec<Cookie>, String> {
-        let base = home.join("Library").join("Application Support").join("Firefox");
-        let ini = base.join("profiles.ini");
-        let content = fs::read_to_string(&ini).map_err(|error| format!("cannot read {}: {error}", ini.display()))?;
-        let profiles = parse_profiles_ini(&content, &base);
-        let profile = select_profile(&profiles, opts.profile.as_deref())?;
+        let base = firefox_base(home, opts);
+        let profile = if opts.from.is_some() && base.join("cookies.sqlite").exists() {
+            base.clone()
+        } else {
+            let ini = base.join("profiles.ini");
+            let content = fs::read_to_string(&ini).map_err(|error| format!("cannot read {}: {error}", ini.display()))?;
+            let profiles = parse_profiles_ini(&content, &base);
+            select_profile(&profiles, opts.profile.as_deref())?.to_path_buf()
+        };
         let db = profile.join("cookies.sqlite");
         if !db.exists() {
             return Err(format!("{} does not exist (has Firefox run once?)", db.display()));
@@ -510,20 +545,33 @@ mod platform {
 
     /// The Chrome cookie store for `opts.profile` (default `Default`):
     /// `<Profile>/Network/Cookies`, falling back to the older
-    /// `<Profile>/Cookies`.
+    /// `<Profile>/Cookies`. `opts.from` replaces the base directory
+    /// (`~/Library/Application Support/Google/Chrome`); a `from` directory
+    /// that itself holds `Network/Cookies` or `Cookies` is the profile
+    /// directory and is used directly.
     pub(super) fn chrome_db_path(home: &Path, opts: &ImportOptions) -> Result<PathBuf, String> {
         let profile = opts.profile.as_deref().unwrap_or("Default");
-        let base = home
-            .join("Library")
-            .join("Application Support")
-            .join("Google")
-            .join("Chrome")
-            .join(profile);
-        let network = base.join("Network").join("Cookies");
+        let base = match opts.from.as_deref() {
+            Some(from) => {
+                let from = PathBuf::from(from);
+                let network = from.join("Network").join("Cookies");
+                if network.exists() {
+                    return Ok(network);
+                }
+                let legacy = from.join("Cookies");
+                if legacy.exists() {
+                    return Ok(legacy);
+                }
+                from
+            }
+            None => home.join("Library").join("Application Support").join("Google").join("Chrome"),
+        };
+        let profile_dir = base.join(profile);
+        let network = profile_dir.join("Network").join("Cookies");
         if network.exists() {
             return Ok(network);
         }
-        let legacy = base.join("Cookies");
+        let legacy = profile_dir.join("Cookies");
         if legacy.exists() {
             return Ok(legacy);
         }
@@ -660,12 +708,29 @@ mod platform {
     // Safari
     // ------------------------------------------------------------------
 
-    /// Safari's `~/Library/Cookies/Cookies.binarycookies`. Safari has no
-    /// profiles; the `profile` option is ignored.
-    pub(super) fn safari_read(home: &Path) -> Result<Vec<Cookie>, String> {
-        let path = home.join("Library").join("Cookies").join("Cookies.binarycookies");
+    /// Safari's `~/Library/Cookies/Cookies.binarycookies` (or `opts.from`).
+    /// Safari has no profiles; the `profile` option is ignored.
+    pub(super) fn safari_read(home: &Path, opts: &ImportOptions) -> Result<Vec<Cookie>, String> {
+        let path = safari_path(home, opts);
         let bytes = fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
         safari_parse(&bytes)
+    }
+
+    /// The Safari store path: `opts.from` when given — the directory holding
+    /// `Cookies.binarycookies`, or the file path itself — else
+    /// `~/Library/Cookies/Cookies.binarycookies`.
+    fn safari_path(home: &Path, opts: &ImportOptions) -> PathBuf {
+        match opts.from.as_deref() {
+            Some(from) => {
+                let from = Path::new(from);
+                if from.is_dir() {
+                    from.join("Cookies.binarycookies")
+                } else {
+                    from.to_path_buf()
+                }
+            }
+            None => home.join("Library").join("Cookies").join("Cookies.binarycookies"),
+        }
     }
 
     /// Parses the mixed-endian `Cookies.binarycookies` format
@@ -837,6 +902,7 @@ mod tests {
             browser: Browser::Chrome,
             profile: None,
             domains: None,
+            from: None,
         }
     }
 
@@ -1005,6 +1071,7 @@ mod tests {
             browser,
             profile: None,
             domains: None,
+            from: None,
         }
     }
 
@@ -1162,6 +1229,62 @@ mod tests {
         options.profile = Some("nope".to_owned());
         let error = platform::read_from(&home, &options, NOW).unwrap_err();
         assert!(error.contains("available"), "{error}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn firefox_from_reads_a_profile_directory_copy() {
+        // `from` is the profile directory itself: it holds cookies.sqlite,
+        // so profiles.ini discovery is skipped and the real home is unused.
+        let dir = fixture_dir("firefox-from-profile");
+        let profile = dir.join("profile-copy");
+        std::fs::create_dir_all(&profile).unwrap();
+        create_firefox_db(&profile.join("cookies.sqlite"), &firefox_fixture_rows());
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut options = macos_opts(Browser::Firefox);
+        options.from = Some(profile.to_string_lossy().into_owned());
+        let cookies = platform::read_from(&home, &options, NOW).unwrap();
+        assert_eq!(cookies.len(), 3, "{cookies:?}");
+        let session = cookies.iter().find(|c| c.name == "session").unwrap();
+        assert_eq!(session.value, "abc");
+        assert_eq!(session.domain, ".example.com");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn firefox_from_reads_a_base_directory_copy() {
+        // `from` is the base directory: the usual profiles.ini discovery
+        // runs inside it and the profile option still applies.
+        let dir = fixture_dir("firefox-from-base");
+        let base = dir.join("firefox-copy");
+        std::fs::create_dir_all(base.join("Profiles/abc123.default-release")).unwrap();
+        std::fs::create_dir_all(base.join("Profiles/zzz.other")).unwrap();
+        std::fs::write(base.join("profiles.ini"), PROFILES_INI).unwrap();
+        create_firefox_db(&base.join("Profiles/abc123.default-release/cookies.sqlite"), &firefox_fixture_rows());
+        create_firefox_db(&base.join("Profiles/zzz.other/cookies.sqlite"), &[]);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut options = macos_opts(Browser::Firefox);
+        options.from = Some(base.to_string_lossy().into_owned());
+
+        // No explicit profile: the Default=1 profile of the copy wins.
+        let cookies = platform::read_from(&home, &options, NOW).unwrap();
+        assert_eq!(cookies.len(), 3, "{cookies:?}");
+
+        // The profile option still selects inside the copied base directory.
+        options.profile = Some("other".to_owned());
+        let cookies = platform::read_from(&home, &options, NOW).unwrap();
+        assert!(cookies.is_empty());
+
+        // A `from` directory with neither cookies.sqlite nor profiles.ini
+        // fails on the missing profiles.ini inside the copy.
+        let empty = dir.join("empty-copy");
+        std::fs::create_dir_all(&empty).unwrap();
+        options.profile = None;
+        options.from = Some(empty.to_string_lossy().into_owned());
+        let error = platform::read_from(&home, &options, NOW).unwrap_err();
+        assert!(error.contains("profiles.ini"), "{error}");
     }
 
     #[test]
@@ -1498,6 +1621,66 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
+    fn chrome_from_reads_a_profile_directory_copy() {
+        // `from` is the profile directory itself: it holds Network/Cookies,
+        // so it is used directly and the real home is unused.
+        let secret = b"test-safe-storage-secret";
+        let dir = fixture_dir("chrome-from-profile");
+        let profile = dir.join("Default");
+        std::fs::create_dir_all(profile.join("Network")).unwrap();
+        create_chrome_db(&profile.join("Network/Cookies"), &chrome_fixture(secret));
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut options = macos_opts(Browser::Chrome);
+        options.from = Some(profile.to_string_lossy().into_owned());
+        let cookies = platform::chrome_read_with(&home, &options, || Ok(secret.to_vec())).unwrap();
+        assert_eq!(cookies.len(), 4, "{cookies:?}");
+        let session = cookies.iter().find(|c| c.name == "session").unwrap();
+        assert_eq!(session.value, "abc"); // decrypted round-trip still works
+
+        // The legacy <Profile>/Cookies layout is recognized too.
+        let dir = fixture_dir("chrome-from-profile-legacy");
+        let profile = dir.join("Default");
+        std::fs::create_dir_all(&profile).unwrap();
+        create_chrome_db(&profile.join("Cookies"), &chrome_fixture(secret));
+        options.from = Some(profile.to_string_lossy().into_owned());
+        let cookies = platform::chrome_read_with(&home, &options, || Ok(secret.to_vec())).unwrap();
+        assert_eq!(cookies.len(), 4, "{cookies:?}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn chrome_from_reads_a_base_directory_copy() {
+        // `from` is the base directory: <from>/<Profile>/Network/Cookies and
+        // the profile option still applies inside the copy.
+        let secret = b"test-safe-storage-secret";
+        let dir = fixture_dir("chrome-from-base");
+        let base = dir.join("chrome-copy");
+        std::fs::create_dir_all(base.join("Default/Network")).unwrap();
+        std::fs::create_dir_all(base.join("Profile 2/Network")).unwrap();
+        create_chrome_db(&base.join("Default/Network/Cookies"), &chrome_fixture(secret));
+        create_chrome_db(&base.join("Profile 2/Network/Cookies"), &[]);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut options = macos_opts(Browser::Chrome);
+        options.from = Some(base.to_string_lossy().into_owned());
+
+        let cookies = platform::chrome_read_with(&home, &options, || Ok(secret.to_vec())).unwrap();
+        assert_eq!(cookies.len(), 4, "{cookies:?}");
+
+        options.profile = Some("Profile 2".to_owned());
+        let cookies = platform::chrome_read_with(&home, &options, || Ok(secret.to_vec())).unwrap();
+        assert!(cookies.is_empty());
+
+        // A missing store inside the copy errors, naming the profile.
+        options.profile = Some("Nope".to_owned());
+        let error = platform::chrome_read_with(&home, &options, || Ok(secret.to_vec())).unwrap_err();
+        assert!(error.contains("no Chrome cookie store"), "{error}");
+        assert!(error.contains("Nope"), "{error}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
     fn chrome_expiry_conversion() {
         assert_eq!(platform::chrome_expiry_to_unix(11_644_473_600_000_000), 0.0); // 1970-01-01
         assert_eq!(platform::chrome_expiry_to_unix(FUTURE_UTC), FUTURE); // 2030-01-01
@@ -1682,6 +1865,42 @@ mod tests {
         options.domains = Some(vec!["example.com".to_owned()]);
         let cookies = platform::read_from(&home, &options, NOW).unwrap();
         assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].name, "keep");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn safari_from_reads_a_directory_or_file_copy() {
+        // `from` may be the directory holding Cookies.binarycookies or the
+        // file path itself; the real home is unused either way.
+        let dir = fixture_dir("safari-from");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let cocoa_future = FUTURE - 978_307_200.0;
+        let bytes = build_binarycookies(&[SafariFixtureRecord {
+            domain: ".example.com",
+            name: "keep",
+            path: "/",
+            value: "v",
+            flags: 0x1,
+            expiry: cocoa_future,
+        }]);
+        let copy = dir.join("cookies-copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("Cookies.binarycookies"), &bytes).unwrap();
+        let mut options = macos_opts(Browser::Safari);
+
+        // from = the directory holding the store.
+        options.from = Some(copy.to_string_lossy().into_owned());
+        let cookies = platform::read_from(&home, &options, NOW).unwrap();
+        assert_eq!(cookies.len(), 1, "{cookies:?}");
+        assert_eq!(cookies[0].name, "keep");
+        assert_eq!(cookies[0].expires, Some(FUTURE));
+
+        // from = the file itself.
+        options.from = Some(copy.join("Cookies.binarycookies").to_string_lossy().into_owned());
+        let cookies = platform::read_from(&home, &options, NOW).unwrap();
+        assert_eq!(cookies.len(), 1, "{cookies:?}");
         assert_eq!(cookies[0].name, "keep");
     }
 

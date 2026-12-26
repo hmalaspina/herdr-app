@@ -103,8 +103,8 @@ pub const COMMANDS: &[Command] = &[
         "Capture a web pane's view (default: the focused one) as a PNG written to path (default: herdr-web-<pane>.png in the app's working directory) and reply with the absolute path. Fails when the pane has no web engine."),
     cmd("web.state", &[opt("pane")],
         "Reply with a web pane's state (default: the focused one) as JSON: url, title, loading, can_go_back, can_go_forward. Fails when the pane has no web engine."),
-    cmd("web.cookies.import", &[req("browser"), opt("profile"), opt("domains"), opt("pane")],
-        "Import session cookies from a browser store into a web pane's engine (default: the focused one) and reply with the injected cookie count, awaited before any navigation there. browser is \"chrome\", \"safari\" or \"firefox\"; profile picks the browser profile (Chrome: a directory name, default \"Default\"; Firefox: a name or path from profiles.ini; Safari ignores it); domains keeps only cookies whose domain matches an entry (one string or a list). The first Chrome import can show a macOS Keychain consent prompt (Chrome Safe Storage). Fails when the pane has no web engine."),
+    cmd("web.cookies.import", &[req("browser"), opt("profile"), opt("domains"), opt("from"), opt("pane")],
+        "Import session cookies from a browser store into a web pane's engine (default: the focused one) and reply with the injected cookie count, awaited before any navigation there. browser is \"chrome\", \"safari\" or \"firefox\"; profile picks the browser profile (Chrome: a directory name, default \"Default\"; Firefox: a name or path from profiles.ini; Safari ignores it); domains keeps only cookies whose domain matches an entry (one string or a list); from imports from a copy of the browser folder at that path instead of the real browser directory (Firefox: the profile directory itself when it holds cookies.sqlite, else the base directory profiles.ini discovery runs in; Chrome: the profile directory itself when it holds Network/Cookies or Cookies, else the base directory; Safari: the directory holding Cookies.binarycookies or the file itself) — useful when macOS TCC blocks the real browser folders. The first Chrome import can show a macOS Keychain consent prompt (Chrome Safe Storage). Fails when the pane has no web engine."),
     // The app.
     cmd("app.help", &[], "Toggle the keys dialog."),
     cmd("app.welcome", &[], "Show the welcome again."),
@@ -275,6 +275,7 @@ mod tests {
         // The cookie import's browser is validated by the command itself.
         let import = find("web.cookies.import").unwrap();
         assert!(validate_args(import, &json!({ "browser": "chrome", "domains": ["example.com"] })).is_ok());
+        assert!(validate_args(import, &json!({ "browser": "firefox", "from": "/tmp/profile-copy" })).is_ok());
         assert!(validate_args(import, &json!({ "browser": "chrome", "profil": "Default" })).is_err());
     }
 }

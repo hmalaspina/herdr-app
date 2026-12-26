@@ -173,6 +173,7 @@ herdr-app do web.click --selector '#login' --pane p12  # fails when no element m
 herdr-app do web.screenshot --pane p12                # PNG; replies with the absolute path
 herdr-app do web.state --pane p12                     # JSON: url, title, loading, can_go_back, can_go_forward
 herdr-app do web.cookies.import --browser chrome --domains '["example.com"]' --pane p12
+herdr-app do web.cookies.import --browser firefox --from ~/Desktop/firefox-copy --pane p12
 ```
 
 `web.open` reuses a pane that already shows a web view (navigates it when given
@@ -181,8 +182,15 @@ a url, and focuses it) instead of splitting a second one; `direction` is
 `web.screenshot` defaults to `herdr-web-<pane>.png` in the app's working
 directory. `web.cookies.import` reads session cookies from a browser store
 (`browser`: `"chrome"`, `"safari"` or `"firefox"`; `profile` picks the profile,
-`domains` keeps only matching cookie domains) and injects them into the pane's
-engine, awaited before any navigation there; the first Chrome import can show a
+`domains` keeps only matching cookie domains, `from` imports from a copy of the
+browser folder at that path instead of the real browser directory — Firefox:
+the profile directory itself when it holds `cookies.sqlite`, else the base
+directory `profiles.ini` discovery runs in; Chrome: the profile directory
+itself when it holds `Network/Cookies` or `Cookies`, else the base directory;
+Safari: the directory holding `Cookies.binarycookies` or the file itself —
+useful when macOS TCC blocks the real browser folders for an unsigned binary)
+and injects them into the pane's engine, awaited before any navigation there;
+the first Chrome import can show a
 macOS Keychain consent prompt (Chrome Safe Storage). While an import runs in a
 pane, `web.navigate` there is refused until it lands. The web view itself is
 interactive: the person can click and type in the page. While the page has

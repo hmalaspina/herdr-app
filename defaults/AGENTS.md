@@ -845,9 +845,11 @@ The main ones:
   default `herdr-web-<pane>.png` in the app's working directory, and replies
   with the absolute path), `web.state {pane?}` (replies JSON: url, title,
   loading, can_go_back, can_go_forward), `web.cookies.import {browser,
-  profile?, domains?, pane?}` (browser: "chrome", "safari" or "firefox";
+  profile?, domains?, from?, pane?}` (browser: "chrome", "safari" or "firefox";
   profile picks the browser profile, domains keeps only matching cookie
-  domains; injects the session cookies into the pane's engine and replies with
+  domains, from imports from a copy of the browser folder at that path instead
+  of the real browser directory — useful when macOS TCC blocks the real
+  folders; injects the session cookies into the pane's engine and replies with
   the count, awaited before any navigation there; the first Chrome import can
   show a macOS Keychain consent prompt for Chrome Safe Storage). Every web
   command defaults `pane` to the focused pane and fails clearly when the target

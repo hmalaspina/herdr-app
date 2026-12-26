@@ -4478,6 +4478,11 @@ impl AppWindow {
                     }
                     Some(_) => return self.fail("web.cookies.import domains must be a string or a list of strings"),
                 };
+                let from = match a.get("from") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(from)) => Some(from.clone()),
+                    Some(_) => return self.fail("web.cookies.import from must be a string path"),
+                };
                 let pane = match self.web_pane(a) {
                     Ok(pane) => pane,
                     Err(error) => return self.fail(error),
@@ -4490,7 +4495,7 @@ impl AppWindow {
                     self.web_imports.remove(&pane);
                     return self.fail(error);
                 }
-                let opts = crate::web::cookies::ImportOptions { browser, profile, domains };
+                let opts = crate::web::cookies::ImportOptions { browser, profile, domains, from };
                 let reply = self.web_reply.take();
                 let name = name.to_owned();
                 cx.spawn_in(window, async move |this, cx| {
