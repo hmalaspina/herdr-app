@@ -159,6 +159,34 @@ older than 0.1.13, Herdr also ends hidden children when closing. `terminal.kill`
 always follows the sub-agent tree. Both walks stop at children with a pane or a
 `herdr.space` label. Core still applies parent-lifetime rules to every exit.
 
+## Web panes
+
+A pane can host an embedded web view (the shipped `web` mod). Drive it with the
+`web.*` commands; each takes an optional `pane` (default: the focused pane) and
+fails clearly when that pane has no web engine (no web view rendered in it):
+
+```sh
+herdr-app do web.open --url example.com               # split a web pane right of the focused one
+herdr-app do web.navigate --url https://example.com --pane p12
+herdr-app do web.eval --js 'document.title' --pane p12 # replies with the result string
+herdr-app do web.click --selector '#login' --pane p12  # fails when no element matches
+herdr-app do web.screenshot --pane p12                # PNG; replies with the absolute path
+herdr-app do web.state --pane p12                     # JSON: url, title, loading, can_go_back, can_go_forward
+herdr-app do web.cookies.import --browser chrome --domains '["example.com"]' --pane p12
+```
+
+`web.open` reuses a pane that already shows a web view (navigates it when given
+a url, and focuses it) instead of splitting a second one; `direction` is
+`"right"` (default) or `"down"`. URLs are normalized: bare hosts get `https://`.
+`web.screenshot` defaults to `herdr-web-<pane>.png` in the app's working
+directory. `web.cookies.import` reads session cookies from a browser store
+(`browser`: `"chrome"`, `"safari"` or `"firefox"`; `profile` picks the profile,
+`domains` keeps only matching cookie domains) and injects them into the pane's
+engine, awaited before any navigation there; the first Chrome import can show a
+macOS Keychain consent prompt (Chrome Safe Storage). While an import runs in a
+pane, `web.navigate` there is refused until it lands. The web view itself is
+interactive: the person can click and type in the page.
+
 ## Customize layouts, keys, or mods
 
 First read `~/.config/herdr-app/AGENTS.md` (or `$HERDR_APP_HOME/AGENTS.md` if

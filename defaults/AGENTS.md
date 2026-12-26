@@ -827,6 +827,26 @@ The main ones:
   children and keeps children started with `--outlive-parent` running.
   On cores older than 0.1.13, Herdr ends hidden children too, stopping at
   children with a pane or `herdr.space` label.
+- Web panes: `web.open {url?, pane?, direction?}` (open a pane hosting the
+  shipped `web` mod with props {url}: when the target pane already shows a web
+  view, reuse it — navigate it to url when given, and focus it — otherwise
+  split it in `direction`, "right" default or "down"; bare hosts get https://;
+  for a whole new tab, `tab.new {mod: "web", props: {url}}`),
+  `web.navigate {url, pane?}` (normalized url),
+  `web.eval {js, pane?}` (replies with the result's string description),
+  `web.click {selector, pane?}` (clicks the element matching the CSS selector;
+  fails when none matches), `web.screenshot {path?, pane?}` (writes a PNG,
+  default `herdr-web-<pane>.png` in the app's working directory, and replies
+  with the absolute path), `web.state {pane?}` (replies JSON: url, title,
+  loading, can_go_back, can_go_forward), `web.cookies.import {browser,
+  profile?, domains?, pane?}` (browser: "chrome", "safari" or "firefox";
+  profile picks the browser profile, domains keeps only matching cookie
+  domains; injects the session cookies into the pane's engine and replies with
+  the count, awaited before any navigation there; the first Chrome import can
+  show a macOS Keychain consent prompt for Chrome Safe Storage). Every web
+  command defaults `pane` to the focused pane and fails clearly when the target
+  pane has no web engine (no web view rendered in it); while a cookie import
+  runs in a pane, navigation there is refused until it lands.
 - Terminals: `terminal.open {argv?, folder?, place?, name?}` (`folder` sets the
   starting directory for tabs and right/down splits, with or without `argv`),
   `terminal.kill {terminal}` (ends the sub-agent tree, stopping at children with a

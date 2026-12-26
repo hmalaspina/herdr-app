@@ -565,6 +565,16 @@ pub struct AppWindow {
     notification_actions: VecDeque<(String, Value)>,
     /// What the last command made or why it didn't (for callers that wait for it).
     reply: Option<Value>,
+    /// The control socket's reply channel, parked here while a web.* command
+    /// runs (run_command moves it here for web.* names): the asynchronous
+    /// arms (web.eval, web.click, web.screenshot, web.cookies.import) take it
+    /// and answer from their spawned task; an arm that answers synchronously
+    /// leaves it, and run_command hands it back to the caller.
+    web_reply: Option<std::sync::mpsc::Sender<Value>>,
+    /// Panes with a cookie import in flight: web.navigate and web.open's
+    /// reuse path refuse to navigate there until the import landed, so the
+    /// cookies are in the store before the page loads them.
+    web_imports: HashSet<String>,
     /// The `where` label last written per terminal address.
     written_where: HashMap<String, String>,
     /// `herdr.seen` turns written but not yet back from the core.
@@ -700,6 +710,8 @@ impl AppWindow {
             notification_prefix: format!("herdr-app/{:x}/", SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos()),
             notification_actions: VecDeque::new(),
             reply: None,
+            web_reply: None,
+            web_imports: HashSet::new(),
             written_where: HashMap::new(),
             written_seen: HashMap::new(),
             looked: HashMap::new(),
@@ -3221,6 +3233,70 @@ impl AppWindow {
         Ok(json!({ "pane": new }))
     }
 
+    // ---- web panes (the web.* commands; engines live in web::integrate's registry)
+
+    /// The pane a web.* command acts on: the explicit `pane`, else the focused one.
+    fn web_pane(&self, a: &Value) -> Result<String, String> {
+        Self::owned(a, "pane").or_else(|| self.model.focused_pane()).ok_or_else(|| "no pane: focus one or pass pane".to_owned())
+    }
+
+    /// Runs `f` with the web engine of `pane`, on the main thread, through the
+    /// step-2 registry. Errors when the pane has no engine (no web view has
+    /// been rendered in it). The borrow never crosses an await: callers take
+    /// the receiver out and await it after this returns.
+    fn with_web_engine<R>(pane: &str, f: impl FnOnce(&mut (dyn crate::web::WebEngine + 'static)) -> R) -> Result<R, String> {
+        crate::web::integrate::with_registry(|registry| {
+            registry.get_mut(pane).map(f).ok_or_else(|| format!("pane {pane:?} has no web engine: open one with web.open"))
+        })
+    }
+
+    /// Whether the pane's block shows the shipped web mod, host of its engine.
+    fn pane_hosts_web(&self, pane: &str) -> bool {
+        self.model
+            .tab_of(pane)
+            .and_then(|tab| tab.root.find(pane))
+            .and_then(Node::content)
+            .is_some_and(|content| matches!(content, Content::Mod { name, .. } if name == "web"))
+    }
+
+    /// Delivers an asynchronous web command's outcome: to the `herdr-app do`
+    /// caller when one waits (the channel run_command parked in `web_reply`),
+    /// or as an error toast when a person ran it (a key, click, mod or the
+    /// palette), like a failed launch does.
+    fn web_deliver(&mut self, name: &str, reply: Option<std::sync::mpsc::Sender<Value>>, result: Result<Value, String>, window: &mut Window, cx: &mut Context<Self>) {
+        match (reply, result) {
+            (Some(reply), result) => {
+                let _ = reply.send(result.unwrap_or_else(|error| json!({ "error": error })));
+            }
+            (None, Ok(_)) => {}
+            (None, Err(error)) => self.command_error(name, &error, window, cx),
+        }
+    }
+
+    /// Spawns the task that awaits a web view's asynchronous evaluation and
+    /// delivers the mapped result. The engine call itself already happened on
+    /// the main thread; only the receiver crosses into the task.
+    fn web_await_eval(
+        &mut self,
+        name: &str,
+        receiver: async_channel::Receiver<anyhow::Result<String>>,
+        map: impl FnOnce(String) -> Result<Value, String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reply = self.web_reply.take();
+        let name = name.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match receiver.recv().await {
+                Ok(Ok(value)) => map(value),
+                Ok(Err(error)) => Err(format!("{error:#}")),
+                Err(error) => Err(format!("the web view answered on a closed channel: {error}")),
+            };
+            let _ = this.update_in(cx, |this, window, cx| this.web_deliver(&name, reply, result, window, cx));
+        })
+        .detach();
+    }
+
     /// Ask only whether a missing terminal is closed. Core owns restarting it.
     fn check_closed(&mut self, missing: Vec<(String, String)>, window: &mut Window, cx: &mut Context<Self>) {
         self.checking_closed = true;
@@ -3569,7 +3645,18 @@ impl AppWindow {
             Err(error) => return json!({"error": error}),
         }
         self.reply = None;
+        // The web.* arms that answer asynchronously (web.eval, web.click,
+        // web.screenshot, web.cookies.import) take this channel and reply
+        // from their spawned task; the synchronous arms leave it here and it
+        // goes back to the caller below. Keys, clicks and mods pass no
+        // channel and never wait for a reply.
+        if name.starts_with("web.") {
+            self.web_reply = reply.take();
+        }
         self.dispatch(name, &args, person, window, cx);
+        if let Some(taken) = self.web_reply.take() {
+            *reply = Some(taken);
+        }
         self.flush_documents(false, window, cx);
         self.reply.take().unwrap_or_else(|| json!({ "ok": true }))
     }
@@ -4187,6 +4274,228 @@ impl AppWindow {
                     self.close_overlay(&id, window, cx);
                 }
                 return;
+            }
+            // ---- web panes
+            "web.open" => {
+                let axis = match Self::arg(a, "direction") {
+                    None | Some("right") => Axis::Row,
+                    Some("down") => Axis::Column,
+                    Some(other) => return self.fail(format!("web.open direction is \"right\" or \"down\", not {other:?}")),
+                };
+                let url = match Self::arg(a, "url") {
+                    Some(raw) => match crate::web::normalize_url(raw) {
+                        Some(url) => Some(url),
+                        None => return self.fail("web.open url is empty"),
+                    },
+                    None => None,
+                };
+                let Some(target) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) else {
+                    return self.fail("no pane to open a web view in: focus one or pass pane");
+                };
+                if self.pane_hosts_web(&target) {
+                    // Reuse the pane that already shows a web view: navigate
+                    // it (when a url is given) and focus it, rather than
+                    // splitting a second one beside it.
+                    if self.web_imports.contains(&target) {
+                        return self.fail(format!(
+                            "a cookie import is running in pane {target:?}: wait for web.cookies.import to finish before navigating"
+                        ));
+                    }
+                    if let Some(url) = url {
+                        match Self::with_web_engine(&target, |engine| engine.navigate(&url)) {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => return self.fail(format!("{error:#}")),
+                            // No engine attached yet: the mod opens with its own props.
+                            Err(_) => {}
+                        }
+                    }
+                    self.model.focus_pane(&target);
+                    self.answer(Ok(json!({ "pane": target, "reused": true })));
+                } else {
+                    let props = url.map_or_else(|| json!({}), |url| json!({ "url": url }));
+                    let r = self.split_mod(Some(target), axis, "web".to_owned(), props);
+                    self.answer(r);
+                }
+            }
+            "web.navigate" => {
+                let Some(url) = Self::arg(a, "url") else { return self.fail("web.navigate needs url") };
+                let Some(url) = crate::web::normalize_url(url) else { return self.fail("web.navigate url is empty") };
+                let pane = match self.web_pane(a) {
+                    Ok(pane) => pane,
+                    Err(error) => return self.fail(error),
+                };
+                if self.web_imports.contains(&pane) {
+                    return self.fail(format!(
+                        "a cookie import is running in pane {pane:?}: wait for web.cookies.import to finish before navigating"
+                    ));
+                }
+                match Self::with_web_engine(&pane, |engine| engine.navigate(&url)) {
+                    Ok(Ok(())) => self.answer(Ok(json!({ "ok": true, "pane": pane, "url": url }))),
+                    Ok(Err(error)) => self.fail(format!("{error:#}")),
+                    Err(error) => self.fail(error),
+                }
+            }
+            "web.eval" => {
+                let Some(js) = Self::arg(a, "js") else { return self.fail("web.eval needs js") };
+                let pane = match self.web_pane(a) {
+                    Ok(pane) => pane,
+                    Err(error) => return self.fail(error),
+                };
+                let receiver = match Self::with_web_engine(&pane, |engine| engine.evaluate_js(js)) {
+                    Ok(Ok(receiver)) => receiver,
+                    Ok(Err(error)) => return self.fail(format!("{error:#}")),
+                    Err(error) => return self.fail(error),
+                };
+                self.web_await_eval(name, receiver, move |result| Ok(json!({ "ok": true, "pane": pane, "result": result })), window, cx);
+            }
+            "web.click" => {
+                let Some(selector) = Self::arg(a, "selector") else { return self.fail("web.click needs selector") };
+                let js = web_click_js(selector);
+                let selector = selector.to_owned();
+                let pane = match self.web_pane(a) {
+                    Ok(pane) => pane,
+                    Err(error) => return self.fail(error),
+                };
+                let receiver = match Self::with_web_engine(&pane, |engine| engine.evaluate_js(&js)) {
+                    Ok(Ok(receiver)) => receiver,
+                    Ok(Err(error)) => return self.fail(format!("{error:#}")),
+                    Err(error) => return self.fail(error),
+                };
+                self.web_await_eval(
+                    name,
+                    receiver,
+                    move |result| {
+                        if result == "null" {
+                            Err(format!("no element matches selector {selector:?}"))
+                        } else {
+                            Ok(json!({ "ok": true, "pane": pane, "result": result }))
+                        }
+                    },
+                    window,
+                    cx,
+                );
+            }
+            "web.screenshot" => {
+                let pane = match self.web_pane(a) {
+                    Ok(pane) => pane,
+                    Err(error) => return self.fail(error),
+                };
+                let receiver = match Self::with_web_engine(&pane, |engine| engine.screenshot_png()) {
+                    Ok(Ok(receiver)) => receiver,
+                    Ok(Err(error)) => return self.fail(format!("{error:#}")),
+                    Err(error) => return self.fail(error),
+                };
+                let path = Self::owned(a, "path").unwrap_or_else(|| format!("herdr-web-{pane}.png"));
+                let path = match std::path::absolute(&path) {
+                    Ok(path) => path,
+                    Err(error) => return self.fail(format!("cannot resolve the screenshot path: {error}")),
+                };
+                let reply = self.web_reply.take();
+                let name = name.to_owned();
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = match receiver.recv().await {
+                        Ok(Ok(bytes)) => {
+                            let display = path.to_string_lossy().into_owned();
+                            // The write can be megabytes: off the main thread.
+                            match cx.background_executor().spawn(async move { std::fs::write(&path, &bytes) }).await {
+                                Ok(()) => Ok(json!({ "ok": true, "pane": pane, "path": display })),
+                                Err(error) => Err(format!("cannot write {display}: {error}")),
+                            }
+                        }
+                        Ok(Err(error)) => Err(format!("{error:#}")),
+                        Err(error) => Err(format!("the web view answered on a closed channel: {error}")),
+                    };
+                    let _ = this.update_in(cx, |this, window, cx| this.web_deliver(&name, reply, result, window, cx));
+                })
+                .detach();
+            }
+            "web.state" => {
+                let pane = match self.web_pane(a) {
+                    Ok(pane) => pane,
+                    Err(error) => return self.fail(error),
+                };
+                match Self::with_web_engine(&pane, |engine| engine.state()) {
+                    Ok(state) => {
+                        let mut value = serde_json::to_value(state).unwrap_or(Value::Null);
+                        if let Some(object) = value.as_object_mut() {
+                            object.insert("pane".to_owned(), json!(pane));
+                        }
+                        self.answer(Ok(value));
+                    }
+                    Err(error) => self.fail(error),
+                }
+            }
+            "web.cookies.import" => {
+                let Some(browser) = Self::arg(a, "browser") else { return self.fail("web.cookies.import needs browser") };
+                let browser = match web_browser(browser) {
+                    Ok(browser) => browser,
+                    Err(error) => return self.fail(error),
+                };
+                let profile = Self::owned(a, "profile");
+                let domains = match a.get("domains") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(domain)) => Some(vec![domain.clone()]),
+                    Some(Value::Array(items)) => {
+                        let mut domains = Vec::with_capacity(items.len());
+                        for item in items {
+                            let Some(domain) = item.as_str() else {
+                                return self.fail("web.cookies.import domains must be a string or a list of strings");
+                            };
+                            domains.push(domain.to_owned());
+                        }
+                        Some(domains)
+                    }
+                    Some(_) => return self.fail("web.cookies.import domains must be a string or a list of strings"),
+                };
+                let pane = match self.web_pane(a) {
+                    Ok(pane) => pane,
+                    Err(error) => return self.fail(error),
+                };
+                if !self.web_imports.insert(pane.clone()) {
+                    return self.fail(format!("a cookie import is already running in pane {pane:?}"));
+                }
+                // Fail now, before the read, when the pane has no engine.
+                if let Err(error) = Self::with_web_engine(&pane, |_| ()) {
+                    self.web_imports.remove(&pane);
+                    return self.fail(error);
+                }
+                let opts = crate::web::cookies::ImportOptions { browser, profile, domains };
+                let reply = self.web_reply.take();
+                let name = name.to_owned();
+                cx.spawn_in(window, async move |this, cx| {
+                    // The read does file I/O and can prompt for the Keychain:
+                    // off the main thread. The injection itself must stay on
+                    // the main thread, where the engine lives, and no registry
+                    // borrow may cross an await (a render would re-enter the
+                    // registry), so the read, the set_cookies call and the
+                    // awaited confirmation are separate steps here — the same
+                    // order cookies::import_into runs them in, and the
+                    // confirmation is awaited before any navigation (the
+                    // web_imports mark keeps web.navigate out meanwhile).
+                    let read = cx.background_executor().spawn(async move { crate::web::cookies::read_cookies(&opts) }).await;
+                    let result = match read {
+                        Ok(cookies) => {
+                            let count = cookies.len();
+                            let injected = this.update_in(cx, |_, _, _| Self::with_web_engine(&pane, |engine| engine.set_cookies(&cookies)));
+                            match injected {
+                                Ok(Ok(Ok(receiver))) => match receiver.recv().await {
+                                    Ok(Ok(())) => Ok(json!({ "ok": true, "pane": pane, "cookies": count })),
+                                    Ok(Err(error)) => Err(format!("cookie injection failed: {error:#}")),
+                                    Err(error) => Err(format!("the web view answered on a closed channel: {error}")),
+                                },
+                                Ok(Ok(Err(error))) => Err(format!("{error:#}")),
+                                Ok(Err(error)) => Err(error),
+                                Err(_) => Err("the window closed during the import".to_owned()),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.web_imports.remove(&pane);
+                        this.web_deliver(&name, reply, result, window, cx);
+                    });
+                })
+                .detach();
             }
             // ---- the app
             "app.welcome" => {
@@ -6154,9 +6463,32 @@ fn swap_by(args: &Value) -> Result<SwapBy<'_>, String> {
 fn needs_model_pane(name: &str, args: &Value) -> bool {
     match name {
         "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
+        // The web.* commands default to the focused pane too.
+        "web.open" | "web.navigate" | "web.eval" | "web.click" | "web.screenshot" | "web.state" | "web.cookies.import" => {
+            AppWindow::arg(args, "pane").is_none()
+        }
         "pane.go" => true,
         "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
         _ => false,
+    }
+}
+
+/// The JS `web.click` evaluates. A JSON string literal is a valid JS string
+/// literal, so the selector embeds without escaping bugs. The page returns
+/// null when nothing matches (the arm turns that into an error) and
+/// "clicked" otherwise.
+fn web_click_js(selector: &str) -> String {
+    let selector = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_owned());
+    format!("(() => {{ const el = document.querySelector({selector}); if (!el) return null; el.click(); return \"clicked\"; }})()")
+}
+
+/// The browser store `web.cookies.import` reads, or an error naming the valid ones.
+fn web_browser(name: &str) -> Result<crate::web::cookies::Browser, String> {
+    match name {
+        "chrome" => Ok(crate::web::cookies::Browser::Chrome),
+        "safari" => Ok(crate::web::cookies::Browser::Safari),
+        "firefox" => Ok(crate::web::cookies::Browser::Firefox),
+        other => Err(format!("web.cookies.import browser is \"chrome\", \"safari\" or \"firefox\", not {other:?}")),
     }
 }
 
@@ -10452,6 +10784,37 @@ export default class Probe extends View { render() { return div().child("probe")
         for name in ["pane.focus", "terminal.copy", "terminal.paste", "terminal.paste_image", "terminal.right_click"] {
             assert!(!super::needs_model_pane(name, &json!({})), "{name}");
         }
+    }
+
+    #[test]
+    fn web_commands_default_to_the_focused_pane_unless_one_is_passed() {
+        use serde_json::json;
+        for name in ["web.open", "web.navigate", "web.eval", "web.click", "web.screenshot", "web.state", "web.cookies.import"] {
+            assert!(super::needs_model_pane(name, &json!({})), "{name}");
+            assert!(super::needs_model_pane(name, &json!({"pane": null})), "{name}");
+            assert!(!super::needs_model_pane(name, &json!({"pane": "explicit-pane"})), "{name}");
+        }
+    }
+
+    #[test]
+    fn web_click_js_embeds_the_selector_as_a_js_string_literal() {
+        assert_eq!(
+            super::web_click_js("#save"),
+            "(() => { const el = document.querySelector(\"#save\"); if (!el) return null; el.click(); return \"clicked\"; })()"
+        );
+        // Quotes and backslashes in the selector cannot break out of the string.
+        let js = super::web_click_js("a\"b\\c");
+        assert!(js.contains("document.querySelector(\"a\\\"b\\\\c\")"), "{js}");
+    }
+
+    #[test]
+    fn web_browser_accepts_only_the_three_stores() {
+        use crate::web::cookies::Browser;
+        assert_eq!(super::web_browser("chrome"), Ok(Browser::Chrome));
+        assert_eq!(super::web_browser("safari"), Ok(Browser::Safari));
+        assert_eq!(super::web_browser("firefox"), Ok(Browser::Firefox));
+        let error = super::web_browser("edge").unwrap_err();
+        assert!(error.contains("\"chrome\", \"safari\" or \"firefox\"") && error.contains("\"edge\""), "{error}");
     }
 
     #[test]

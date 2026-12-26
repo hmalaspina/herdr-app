@@ -90,6 +90,21 @@ pub const COMMANDS: &[Command] = &[
     cmd("layout.reset", &[opt("name")], "Reset a shipped layout and its clicks (the old file is kept aside)."),
     cmd("mod.open", &[req("name")], "Toggle a mod as the overlay its mod.json describes; calling again closes it."),
     cmd("overlay.close", &[opt("id")], "Close an overlay (default: the top dialog or popup)."),
+    // Web panes.
+    cmd("web.open", &[opt("url"), opt("pane"), opt("direction")],
+        "Open a web pane hosting the shipped \"web\" mod, with props {url}: when the target pane (default: the focused one) already shows a web view, reuse it (navigate to url when given, and focus it); otherwise split it in direction (\"right\" default, or \"down\"). Bare hosts get https://. For a whole new tab instead: tab.new {mod: \"web\", props: {url}}."),
+    cmd("web.navigate", &[req("url"), opt("pane")],
+        "Navigate a web pane (default: the focused one) to url, normalized (bare hosts get https://). Fails when the pane has no web engine or a cookie import is running there."),
+    cmd("web.eval", &[req("js"), opt("pane")],
+        "Evaluate js in the page of a web pane (default: the focused one) and reply with the result's string description (\"undefined\" when the page produced no value). Fails when the pane has no web engine."),
+    cmd("web.click", &[req("selector"), opt("pane")],
+        "Click the element matching the CSS selector in the page of a web pane (default: the focused one) and reply with the result. Fails when no element matches or the pane has no web engine."),
+    cmd("web.screenshot", &[opt("path"), opt("pane")],
+        "Capture a web pane's view (default: the focused one) as a PNG written to path (default: herdr-web-<pane>.png in the app's working directory) and reply with the absolute path. Fails when the pane has no web engine."),
+    cmd("web.state", &[opt("pane")],
+        "Reply with a web pane's state (default: the focused one) as JSON: url, title, loading, can_go_back, can_go_forward. Fails when the pane has no web engine."),
+    cmd("web.cookies.import", &[req("browser"), opt("profile"), opt("domains"), opt("pane")],
+        "Import session cookies from a browser store into a web pane's engine (default: the focused one) and reply with the injected cookie count, awaited before any navigation there. browser is \"chrome\", \"safari\" or \"firefox\"; profile picks the browser profile (Chrome: a directory name, default \"Default\"; Firefox: a name or path from profiles.ini; Safari ignores it); domains keeps only cookies whose domain matches an entry (one string or a list). The first Chrome import can show a macOS Keychain consent prompt (Chrome Safe Storage). Fails when the pane has no web engine."),
     // The app.
     cmd("app.help", &[], "Toggle the keys dialog."),
     cmd("app.welcome", &[], "Show the welcome again."),
@@ -236,5 +251,30 @@ mod tests {
         assert_eq!(missing(move_, &json!({ "id": "sp1", "index": 1 })), None);
         // Names are optional: none is Herdr's automatic one.
         assert_eq!(missing(find("space.new").unwrap(), &json!({})), None);
+    }
+
+    #[test]
+    fn web_commands_take_an_optional_pane_and_their_required_args() {
+        // The arguments an agent must pass; everything else defaults.
+        assert_eq!(missing(find("web.navigate").unwrap(), &json!({})), Some("url"));
+        assert_eq!(missing(find("web.eval").unwrap(), &json!({})), Some("js"));
+        assert_eq!(missing(find("web.click").unwrap(), &json!({})), Some("selector"));
+        assert_eq!(missing(find("web.cookies.import").unwrap(), &json!({})), Some("browser"));
+        for name in ["web.open", "web.screenshot", "web.state"] {
+            assert_eq!(missing(find(name).unwrap(), &json!({})), None, "{name}");
+        }
+        // pane is optional everywhere and type-checked like every other target,
+        // so a malformed one cannot fall back to the focused pane.
+        for name in ["web.open", "web.navigate", "web.eval", "web.click", "web.screenshot", "web.state", "web.cookies.import"] {
+            let c = find(name).unwrap();
+            assert!(c.args.iter().any(|a| a.name == "pane" && !a.required), "{name} needs an optional pane");
+            assert!(validate_args(c, &json!({ "pane": 12 })).is_err(), "{name} accepted a non-string pane");
+            assert!(validate_args(c, &json!({ "pane": Value::Null })).is_ok(), "{name} rejected a null pane");
+            assert!(validate_args(c, &json!({ "pane": "p1" })).is_ok(), "{name} rejected a string pane");
+        }
+        // The cookie import's browser is validated by the command itself.
+        let import = find("web.cookies.import").unwrap();
+        assert!(validate_args(import, &json!({ "browser": "chrome", "domains": ["example.com"] })).is_ok());
+        assert!(validate_args(import, &json!({ "browser": "chrome", "profil": "Default" })).is_err());
     }
 }

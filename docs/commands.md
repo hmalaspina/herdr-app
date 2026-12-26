@@ -513,6 +513,71 @@ Close an overlay (default: the top dialog or popup).
 |---|---|
 | `id` | no |
 
+## `web.open`
+
+Open a web pane hosting the shipped "web" mod, with props {url}: when the target pane (default: the focused one) already shows a web view, reuse it (navigate to url when given, and focus it); otherwise split it in direction ("right" default, or "down"). Bare hosts get https://. For a whole new tab instead: tab.new {mod: "web", props: {url}}.
+
+| Argument | Required |
+|---|---|
+| `url` | no |
+| `pane` | no |
+| `direction` | no |
+
+## `web.navigate`
+
+Navigate a web pane (default: the focused one) to url, normalized (bare hosts get https://). Fails when the pane has no web engine or a cookie import is running there.
+
+| Argument | Required |
+|---|---|
+| `url` | yes |
+| `pane` | no |
+
+## `web.eval`
+
+Evaluate js in the page of a web pane (default: the focused one) and reply with the result's string description ("undefined" when the page produced no value). Fails when the pane has no web engine.
+
+| Argument | Required |
+|---|---|
+| `js` | yes |
+| `pane` | no |
+
+## `web.click`
+
+Click the element matching the CSS selector in the page of a web pane (default: the focused one) and reply with the result. Fails when no element matches or the pane has no web engine.
+
+| Argument | Required |
+|---|---|
+| `selector` | yes |
+| `pane` | no |
+
+## `web.screenshot`
+
+Capture a web pane's view (default: the focused one) as a PNG written to path (default: herdr-web-<pane>.png in the app's working directory) and reply with the absolute path. Fails when the pane has no web engine.
+
+| Argument | Required |
+|---|---|
+| `path` | no |
+| `pane` | no |
+
+## `web.state`
+
+Reply with a web pane's state (default: the focused one) as JSON: url, title, loading, can_go_back, can_go_forward. Fails when the pane has no web engine.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `web.cookies.import`
+
+Import session cookies from a browser store into a web pane's engine (default: the focused one) and reply with the injected cookie count, awaited before any navigation there. browser is "chrome", "safari" or "firefox"; profile picks the browser profile (Chrome: a directory name, default "Default"; Firefox: a name or path from profiles.ini; Safari ignores it); domains keeps only cookies whose domain matches an entry (one string or a list). The first Chrome import can show a macOS Keychain consent prompt (Chrome Safe Storage). Fails when the pane has no web engine.
+
+| Argument | Required |
+|---|---|
+| `browser` | yes |
+| `profile` | no |
+| `domains` | no |
+| `pane` | no |
+
 ## `app.help`
 
 Toggle the keys dialog.
