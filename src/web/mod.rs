@@ -17,7 +17,9 @@
 //!
 //! Every method is implemented on macOS now; nothing is stubbed. What steps
 //! 2-6 add is wiring, not engine operations: rendering, command dispatch,
-//! `reserve_action`, background-color sync and URL-restore calls.
+//! `reserve_action`, background-color sync and URL-restore calls. Step 6 added
+//! that wiring: reserved app-critical keys, the page background report, and
+//! engine removal on pane close (see [`integrate`]).
 //!
 //! Everything runs on the main thread: engines hold live AppKit/WebKit
 //! objects, so neither [`WebEngine`] nor [`Registry`] is `Send`.
@@ -171,6 +173,14 @@ pub trait WebEngine {
     /// [`attach`](Self::attach) ran.
     fn native_view(&self) -> Option<&NativeView>;
 
+    /// The platform view's address, so asynchronous reports from the page
+    /// (its background color, step 6) can be routed back to this engine.
+    /// `None` on platforms without a native view; the macOS backend answers
+    /// its `WKWebView` pointer from creation on.
+    fn view_ptr(&self) -> Option<usize> {
+        None
+    }
+
     /// Navigates to `url` (normalized with [`normalize_url`]) and records it
     /// as the last URL.
     fn navigate(&mut self, url: &str) -> Result<()>;
@@ -257,6 +267,12 @@ impl Registry {
         self.engines.contains_key(pane)
     }
 
+    /// The engine whose platform view is `ptr`, for routing asynchronous
+    /// page reports (the background color) back to their engine.
+    pub fn by_view_ptr(&self, ptr: usize) -> Option<&dyn WebEngine> {
+        self.engines.values().find(|engine| engine.view_ptr() == Some(ptr)).map(Box::as_ref)
+    }
+
     pub fn len(&self) -> usize {
         self.engines.len()
     }
@@ -285,6 +301,7 @@ mod tests {
         state: WebViewState,
         last_url: Option<String>,
         navigations: Vec<String>,
+        view: Option<usize>,
     }
 
     impl StubEngine {
@@ -293,6 +310,7 @@ mod tests {
                 state: WebViewState::default(),
                 last_url: None,
                 navigations: Vec::new(),
+                view: None,
             }
         }
     }
@@ -304,6 +322,10 @@ mod tests {
 
         fn native_view(&self) -> Option<&NativeView> {
             None
+        }
+
+        fn view_ptr(&self) -> Option<usize> {
+            self.view
         }
 
         fn navigate(&mut self, url: &str) -> Result<()> {
@@ -471,6 +493,19 @@ mod tests {
         assert_eq!(engine.state(), WebViewState::default());
         let result = engine.evaluate_js("1 + 1").unwrap().try_recv().unwrap().unwrap();
         assert_eq!(result, "42");
+    }
+
+    #[test]
+    fn registry_routes_a_view_ptr_to_its_engine() {
+        let mut registry = Registry::new();
+        let mut one = StubEngine::new();
+        one.view = Some(0x1000);
+        registry.insert("pane-1".to_owned(), Box::new(one));
+        registry.insert("pane-2".to_owned(), Box::new(StubEngine::new()));
+        assert!(registry.by_view_ptr(0x1000).is_some());
+        assert!(registry.by_view_ptr(0x2000).is_none());
+        // An engine without a platform view never matches.
+        assert!(registry.by_view_ptr(0).is_none());
     }
 
     #[test]

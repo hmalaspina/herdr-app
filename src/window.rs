@@ -1198,13 +1198,18 @@ impl AppWindow {
         if k_time.is_none() || k_time != self.watched.keys {
             match crate::keys::load(cx) {
                 Ok(bindings) => {
-                    crate::keys::install(bindings, cx);
+                    crate::keys::install(bindings.clone(), cx);
+                    // Step 6A: re-bind the app-critical keys to their dedicated
+                    // action types, after install cleared the keymap, so a
+                    // focused web view cannot swallow them.
+                    crate::web::integrate::reserve_critical_keys(&bindings, cx);
                     let _ = std::fs::remove_file(file("keys.error"));
                 }
                 Err(e) => {
                     self.report("keys", &e);
                     if self.watched.keys.is_none() {
                         crate::keys::install(vec![], cx);
+                        crate::web::integrate::reserve_critical_keys(&[], cx);
                     }
                 }
             }
@@ -3259,6 +3264,15 @@ impl AppWindow {
             .is_some_and(|content| matches!(content, Content::Mod { name, .. } if name == "web"))
     }
 
+    /// Drops the web engines of closed panes (step 6E): removing the registry
+    /// entry drops the engine, and its native view detaches once the last
+    /// handle clone drops. Panes without an engine are silently skipped.
+    fn close_web_engines(panes: &[String]) {
+        for pane in panes {
+            crate::web::integrate::remove(pane);
+        }
+    }
+
     /// Delivers an asynchronous web command's outcome: to the `herdr-app do`
     /// caller when one waits (the channel run_command parked in `web_reply`),
     /// or as an error toast when a person ran it (a key, click, mod or the
@@ -3767,7 +3781,10 @@ impl AppWindow {
                     self.confirm("Close space?", &detail, "space.close", json!({ "id": id, "confirmed": true }), window, cx);
                     return;
                 }
+                // Step 6E: drop the web engines of the panes that go with it.
+                let panes = space_panes(&self.model, &id);
                 let addrs = self.model.remove_space(&id);
+                Self::close_web_engines(&panes);
                 self.close_terminals(addrs, cx);
             }
             "space.rename" => {
@@ -3814,7 +3831,10 @@ impl AppWindow {
                     args["confirmed"] = a.get("confirmed").cloned().unwrap_or(Value::Null);
                     return self.dispatch("space.close", &args, person, window, cx);
                 }
+                // Step 6E: drop the web engines of the panes that go with it.
+                let panes = tab_panes(&self.model, &id);
                 let (addrs, _) = self.model.remove_tab(&id);
+                Self::close_web_engines(&panes);
                 self.close_terminals(addrs, cx);
             }
             "tab.rename" => {
@@ -3892,6 +3912,10 @@ impl AppWindow {
                 }
                 let addr = self.model.address_of(&pane);
                 self.model.remove_pane(&pane);
+                // Step 6E: drop the pane's web engine, if it had one. (The
+                // last-pane case above went through tab.close, which collects
+                // the tab's panes itself.)
+                Self::close_web_engines(&[pane]);
                 self.close_terminals(addr.into_iter().collect(), cx);
             }
             "pane.zoom" => {
@@ -4303,10 +4327,12 @@ impl AppWindow {
                     }
                     if let Some(url) = url {
                         match Self::with_web_engine(&target, |engine| engine.navigate(&url)) {
-                            Ok(Ok(())) => {}
+                            // Step 6D: persist the address in the pane's props.
+                            Ok(Ok(())) => web_note_url(&mut self.model, &target, &url),
                             Ok(Err(error)) => return self.fail(format!("{error:#}")),
-                            // No engine attached yet: the mod opens with its own props.
-                            Err(_) => {}
+                            // No engine attached yet: the mod opens with its own
+                            // props; still persist the address for a restore.
+                            Err(_) => web_note_url(&mut self.model, &target, &url),
                         }
                     }
                     self.model.focus_pane(&target);
@@ -4330,7 +4356,12 @@ impl AppWindow {
                     ));
                 }
                 match Self::with_web_engine(&pane, |engine| engine.navigate(&url)) {
-                    Ok(Ok(())) => self.answer(Ok(json!({ "ok": true, "pane": pane, "url": url }))),
+                    Ok(Ok(())) => {
+                        // Step 6D: persist the address in the pane's props, so
+                        // a restored pane reopens on it instead of about:blank.
+                        web_note_url(&mut self.model, &pane, &url);
+                        self.answer(Ok(json!({ "ok": true, "pane": pane, "url": url })))
+                    }
                     Ok(Err(error)) => self.fail(format!("{error:#}")),
                     Err(error) => self.fail(error),
                 }
@@ -6482,6 +6513,43 @@ fn web_click_js(selector: &str) -> String {
     format!("(() => {{ const el = document.querySelector({selector}); if (!el) return null; el.click(); return \"clicked\"; }})()")
 }
 
+/// Writes a web pane's last address back into its mod props (step 6D), so the
+/// persisted document carries it and a restored pane reopens on it instead of
+/// about:blank: the mod passes `props().url` to `webview()`, which the
+/// provider navigates a fresh engine to on attach. No-op when the pane is
+/// gone, is not a web mod pane, or has no props object yet.
+fn web_note_url(model: &mut crate::model::Model, pane: &str, url: &str) {
+    let node = model
+        .spaces
+        .iter_mut()
+        .flat_map(|space| space.tabs.iter_mut())
+        .find_map(|tab| tab.root.find_mut(pane));
+    let Some(node) = node else { return };
+    let crate::layout::Kind::Block { content } = &mut node.kind else { return };
+    let Content::Mod { name, props } = content else { return };
+    if name != "web" {
+        return;
+    }
+    if !props.is_object() {
+        *props = json!({});
+    }
+    props["url"] = json!(url);
+}
+
+/// The pane ids a tab holds, for dropping their web engines when it closes
+/// (step 6E).
+fn tab_panes(model: &crate::model::Model, tab: &str) -> Vec<String> {
+    model.tab(tab).map(|t| t.root.panes().iter().map(|n| n.id.clone()).collect()).unwrap_or_default()
+}
+
+/// The pane ids a space holds, across its tabs (step 6E).
+fn space_panes(model: &crate::model::Model, space: &str) -> Vec<String> {
+    model
+        .space(space)
+        .map(|s| s.tabs.iter().flat_map(|t| t.root.panes().into_iter().map(|n| n.id.clone())).collect())
+        .unwrap_or_default()
+}
+
 /// The browser store `web.cookies.import` reads, or an error naming the valid ones.
 fn web_browser(name: &str) -> Result<crate::web::cookies::Browser, String> {
     match name {
@@ -6858,6 +6926,15 @@ impl Render for AppWindow {
                     return;
                 }
                 this.run_action(a.id(), w, cx);
+            }))
+            // Step 6A: the app-critical keys a focused web view reserved on
+            // its native view. They run the same commands their keys.json
+            // bindings run; reserved, their chords never reach the page.
+            .on_action(cx.listener(|this, _: &crate::web::integrate::PaletteKey, w, cx| {
+                this.run_action("app.palette", w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::web::integrate::EscapeHatchKey, w, cx| {
+                this.run_action("app.reset", w, cx);
             }))
             .on_action(cx.listener(|this, a: &crate::keys::CommandBinding, w, cx| {
                 match a.command() {
@@ -10815,6 +10892,66 @@ export default class Probe extends View { render() { return div().child("probe")
         assert_eq!(super::web_browser("firefox"), Ok(Browser::Firefox));
         let error = super::web_browser("edge").unwrap_err();
         assert!(error.contains("\"chrome\", \"safari\" or \"firefox\"") && error.contains("\"edge\""), "{error}");
+    }
+
+    /// A model with one tab holding a web mod pane beside a terminal pane.
+    fn web_model() -> crate::model::Model {
+        use crate::layout::{Axis, Content, Node};
+        use crate::model::{Model, Tab};
+        let mut model = Model::default();
+        let web = Node::block(
+            "p-web",
+            Content::Mod { name: "web".into(), props: serde_json::json!({ "url": "https://old.example", "keep": 1 }) },
+        );
+        let bare = Node::block("p-bare", Content::Mod { name: "web".into(), props: serde_json::Value::Null });
+        let other = Node::block("p-other", Content::Mod { name: "editor".into(), props: serde_json::json!({}) });
+        let term = crate::model::pane("p-term", "t1");
+        let mut tab = Tab::with_pane("tab", "", term.clone());
+        tab.root = Node::container("tab", Axis::Row, vec![web, bare, other, term]);
+        model.add_space("space", "", "/work", tab);
+        model
+    }
+
+    #[test]
+    fn web_note_url_writes_the_last_address_into_the_web_panes_props() {
+        let mut model = web_model();
+        super::web_note_url(&mut model, "p-web", "https://new.example");
+        let node = model.tab("tab").unwrap().root.find("p-web").unwrap();
+        let Some(crate::layout::Content::Mod { props, .. }) = node.content() else { panic!("web pane") };
+        assert_eq!(props["url"], serde_json::json!("https://new.example"));
+        assert_eq!(props["keep"], serde_json::json!(1), "other props survive");
+        // The persisted document carries the address: a restored pane reopens on it.
+        let document = crate::mirror::Document::capture(&model, None);
+        let persisted = serde_json::to_string(&document).unwrap();
+        assert!(persisted.contains("https://new.example"), "the persisted document carries the address: {persisted}");
+    }
+
+    #[test]
+    fn web_note_url_is_robust_when_the_pane_or_props_are_absent() {
+        let mut model = web_model();
+        // A web pane with no props object yet gets one.
+        super::web_note_url(&mut model, "p-bare", "https://new.example");
+        let node = model.tab("tab").unwrap().root.find("p-bare").unwrap();
+        let Some(crate::layout::Content::Mod { props, .. }) = node.content() else { panic!("bare web pane") };
+        assert_eq!(props["url"], serde_json::json!("https://new.example"));
+        // A terminal pane, another mod, and a missing pane are left alone.
+        super::web_note_url(&mut model, "p-term", "https://no.example");
+        super::web_note_url(&mut model, "p-other", "https://no.example");
+        super::web_note_url(&mut model, "p-gone", "https://no.example");
+        let tab = model.tab("tab").unwrap();
+        assert!(tab.root.find("p-term").unwrap().content().is_some_and(|c| matches!(c, crate::layout::Content::Terminal { .. })));
+        let other = tab.root.find("p-other").unwrap();
+        let Some(crate::layout::Content::Mod { props, .. }) = other.content() else { panic!("other mod") };
+        assert_eq!(props, &serde_json::json!({}), "another mod's props are untouched");
+    }
+
+    #[test]
+    fn pane_lists_cover_the_tab_and_the_space_for_engine_removal() {
+        let model = web_model();
+        assert_eq!(super::tab_panes(&model, "tab"), vec!["p-web", "p-bare", "p-other", "p-term"]);
+        assert_eq!(super::space_panes(&model, "space"), vec!["p-web", "p-bare", "p-other", "p-term"]);
+        assert!(super::tab_panes(&model, "nope").is_empty());
+        assert!(super::space_panes(&model, "nope").is_empty());
     }
 
     #[test]

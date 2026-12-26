@@ -62,9 +62,10 @@ commands. They're rewritten on every start to match this version.
   It does not lay out the mod or run deferred rows, nested renders, or later
   async states. Never call a mod done without a passing check; also try it
   in the app.
-- **Escape hatch:** `ctrl-alt-shift-escape` always works: it sets the shown
-  layout and `keys.json` aside (`*.reset-<time>`) and goes back to the
-  default `main` layout. Nothing can rebind it.
+- **Escape hatch:** `ctrl-alt-shift-escape` always works — even while an
+  embedded web page has keyboard focus: it sets the shown layout and
+  `keys.json` aside (`*.reset-<time>`) and goes back to the default `main`
+  layout. Nothing can rebind it.
 
 ## Seeing the window
 
@@ -1438,7 +1439,16 @@ share one engine, retained across re-renders (the same key shows the same
 page, never a fresh view). `url` is the initial address, applied only when
 the engine first attaches, bare hosts getting `https://`. The page takes
 mouse and keyboard while under the pointer or focused; elements painted after
-it (palettes, dialogs) cover it. A panel mod finds its pane id in `panes()`
+it (palettes, dialogs) cover it. A focused page sees keys first, except two
+app-critical chords that always work: the command palette (whatever chord
+`keys.json` binds `app.palette` to — `cmd-shift-p` on macOS, `ctrl-shift-p`
+elsewhere, by default) and the escape hatch (`ctrl-alt-shift-escape`); every
+other key goes to the page. Where the view is still catching up with its
+element during a resize, it paints the page's own background color.
+`web.navigate` writes the address back into the pane's props, so a pane
+restored on restart reopens on its last address instead of about:blank, and
+closing the pane, tab or space drops its web engine. A panel mod finds its
+pane id in `panes()`
 (mod panes list their `mod` name; `props()` carries only what the opener
 passed) — see the shipped `web` mod, a browser pane with a URL bar and
 back/forward/reload buttons. Drive the page with the `web.*` commands

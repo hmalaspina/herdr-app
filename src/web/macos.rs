@@ -4,7 +4,9 @@
 //! the app's web panes, surviving app restarts — design doc §2 and §5.6).
 //!
 //! Everything here runs on the main thread. All [`WebEngine`] operations are
-//! implemented; what steps 2-6 add is wiring, not engine operations.
+//! implemented; the steps add wiring, not engine operations. Step 6 added the
+//! page background report ([`REPORT_BACKGROUND`]) every engine injects, and
+//! [`WebEngine::view_ptr`] so those reports route back to their engine.
 //!
 //! Asynchronous WebKit APIs (JS evaluation, snapshots, cookie writes) take
 //! completion blocks. Step 1 keeps the dependency set unchanged (raw objc2
@@ -21,11 +23,12 @@ use objc2::{
     encode::{Encode, Encoding},
     msg_send, sel,
     rc::{Allocated, Retained},
-    runtime::{AnyObject, Bool},
+    runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
 };
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     ptr::{self, NonNull},
+    sync::{Mutex, OnceLock},
 };
 
 #[link(name = "WebKit", kind = "framework")]
@@ -279,6 +282,113 @@ completion_channel!(eval, String, (result: *mut AnyObject, error: *mut AnyObject
 completion_channel!(snapshot, Vec<u8>, (image: *mut AnyObject, error: *mut AnyObject), convert_snapshot);
 completion_channel!(cookie_set, (), (), convert_cookie_set);
 
+// MARK: Page background reports (step 6B)
+//
+// `drawsBackground` is false, so where the native view has not caught up with
+// its element during a resize the window would show through. Each page reports
+// its own background color once per navigation (the REPORT_BACKGROUND user
+// script below), and the app paints that color behind the view meanwhile —
+// the mechanism of vendor/gpui-pre/examples/native_view.rs, kept to one
+// report per load instead of its per-frame observer.
+
+/// The script injected into every page at document end: once the page has
+/// loaded, it posts its computed background color to the `herdrBackground`
+/// message handler. `document.body` falls back to the root element, and a
+/// transparent color falls back to white, so the report is always a paintable
+/// `rgb(...)`/`rgba(...)` string.
+const REPORT_BACKGROUND: &str = r#"(function () {
+  function report() {
+    var transparent = "rgba(0, 0, 0, 0)";
+    var root = document.documentElement;
+    var body = document.body || root;
+    var color = getComputedStyle(body).backgroundColor;
+    if (color === transparent && root) { color = getComputedStyle(root).backgroundColor; }
+    if (color === transparent) { color = "rgb(255, 255, 255)"; }
+    window.webkit.messageHandlers.herdrBackground.postMessage(color);
+  }
+  if (document.readyState === "complete") { report(); }
+  else { window.addEventListener("load", report, { once: true }); }
+})();"#;
+
+/// The name of the script message handler the report is posted to.
+const BACKGROUND_HANDLER: &str = "herdrBackground";
+
+/// A page's report of its background color, tagged with the web view it came
+/// from so the app can route it to the right engine.
+pub struct BackgroundReport {
+    /// The reporting `WKWebView`'s address, as [`WebEngine::view_ptr`] answers.
+    pub view: usize,
+    /// The CSS color string (`rgb(...)`/`rgba(...)`) the page computed.
+    pub color: String,
+}
+
+static BACKGROUND_SENDER: OnceLock<async_channel::Sender<BackgroundReport>> = OnceLock::new();
+static BACKGROUND_RECEIVER: OnceLock<Mutex<Option<async_channel::Receiver<BackgroundReport>>>> = OnceLock::new();
+
+/// The process-wide sender every engine's reporter posts to. Created on first
+/// use; the receiver side is taken once by the app (see
+/// [`take_background_receiver`]), so reports never pile up unbound.
+fn background_sender() -> &'static async_channel::Sender<BackgroundReport> {
+    BACKGROUND_SENDER.get_or_init(|| {
+        let (sender, receiver) = async_channel::unbounded();
+        BACKGROUND_RECEIVER.get_or_init(|| Mutex::new(Some(receiver)));
+        sender
+    })
+}
+
+/// The receiving end of the page background reports, once. The app spawns the
+/// single task that applies them to the engines' native views; `None` when it
+/// was already taken.
+pub fn take_background_receiver() -> Option<async_channel::Receiver<BackgroundReport>> {
+    background_sender();
+    BACKGROUND_RECEIVER.get()?.lock().unwrap_or_else(|poison| poison.into_inner()).take()
+}
+
+/// Creates the object the page's script posts its background color to.
+/// Stateless — the callback reads the process-wide channel above and tags the
+/// report with the message's own web view — so one class serves every engine,
+/// and each engine's configuration gets its own instance (retained by its
+/// user content controller, released with the web view).
+fn background_reporter() -> Retained<AnyObject> {
+    extern "C" fn received(_this: &AnyObject, _: Sel, _: *mut AnyObject, message: *mut AnyObject) {
+        // SAFETY: WebKit calls the handler on the main thread with a live
+        // WKScriptMessage; the script posts only strings, and `webView` is
+        // live for the duration of the call (nil maps to view 0, which no
+        // engine matches, dropping the report).
+        unsafe {
+            let body: *mut AnyObject = msg_send![message, body];
+            let text: *const c_char = msg_send![body, UTF8String];
+            if text.is_null() {
+                return;
+            }
+            let color = CStr::from_ptr(text).to_string_lossy().into_owned();
+            let web_view: *mut AnyObject = msg_send![message, webView];
+            background_sender().try_send(BackgroundReport { view: web_view as usize, color }).ok();
+        }
+    }
+
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    let class = CLASS.get_or_init(|| {
+        let mut builder = ClassBuilder::new(c"HerdrWebBackgroundReporter", class!(NSObject))
+            .expect("the class is only registered here");
+        // SAFETY: the function matches the signature of
+        // `-userContentController:didReceiveScriptMessage:`.
+        unsafe {
+            builder.add_method(
+                sel!(userContentController:didReceiveScriptMessage:),
+                received as extern "C" fn(_, _, _, _),
+            );
+        }
+        builder.register()
+    });
+    // SAFETY: the class was built from `NSObject` above; alloc/init is the
+    // plain NSObject creation.
+    unsafe {
+        let reporter: Allocated<AnyObject> = msg_send![*class, alloc];
+        msg_send![reporter, init]
+    }
+}
+
 // MARK: Foundation helpers
 
 /// Foundation's exported cookie property keys and same-site policy values,
@@ -521,6 +631,28 @@ impl WebEngineMacos {
                 msg_send![store_class, defaultDataStore]
             };
             let _: () = msg_send![&*configuration, setWebsiteDataStore: &*data_store];
+            // Step 6B: every page reports its background color once per
+            // navigation (REPORT_BACKGROUND), so GPUI can paint that color
+            // where the native view is still catching up with its element.
+            let content_controller: Retained<AnyObject> = msg_send![&*configuration, userContentController];
+            // WKUserScriptInjectionTimeAtDocumentEnd.
+            const AT_DOCUMENT_END: isize = 1;
+            let script: Retained<AnyObject> = {
+                let allocated: Allocated<AnyObject> = msg_send![class!(WKUserScript), alloc];
+                msg_send![
+                    allocated,
+                    initWithSource: &*ns_string(REPORT_BACKGROUND)?,
+                    injectionTime: AT_DOCUMENT_END,
+                    forMainFrameOnly: Bool::YES
+                ]
+            };
+            let _: () = msg_send![&*content_controller, addUserScript: &*script];
+            let reporter = background_reporter();
+            let _: () = msg_send![
+                &*content_controller,
+                addScriptMessageHandler: &*reporter,
+                name: &*ns_string(BACKGROUND_HANDLER)?
+            ];
             let web_view: Retained<AnyObject> = {
                 let allocated: Allocated<AnyObject> = msg_send![class!(WKWebView), alloc];
                 msg_send![allocated, initWithFrame: FrameRect::default(), configuration: &*configuration]
@@ -565,6 +697,10 @@ impl WebEngine for WebEngineMacos {
 
     fn native_view(&self) -> Option<&NativeView> {
         self.native_view.as_ref()
+    }
+
+    fn view_ptr(&self) -> Option<usize> {
+        Some(Retained::as_ptr(&self.web_view) as usize)
     }
 
     fn navigate(&mut self, url: &str) -> Result<()> {
@@ -731,6 +867,15 @@ mod tests {
     #[test]
     fn data_store_identifier_is_a_uuid() {
         assert!(is_uuid_string(DATA_STORE_IDENTIFIER));
+    }
+
+    #[test]
+    fn background_script_posts_to_the_registered_handler() {
+        assert!(REPORT_BACKGROUND.contains(&format!("messageHandlers.{BACKGROUND_HANDLER}.postMessage")));
+        assert!(REPORT_BACKGROUND.contains("getComputedStyle"));
+        // One report per navigation: a load listener, no observer loop.
+        assert!(REPORT_BACKGROUND.contains("addEventListener(\"load\""));
+        assert!(!REPORT_BACKGROUND.contains("MutationObserver"));
     }
 
     #[test]

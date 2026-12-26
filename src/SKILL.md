@@ -185,7 +185,13 @@ directory. `web.cookies.import` reads session cookies from a browser store
 engine, awaited before any navigation there; the first Chrome import can show a
 macOS Keychain consent prompt (Chrome Safe Storage). While an import runs in a
 pane, `web.navigate` there is refused until it lands. The web view itself is
-interactive: the person can click and type in the page.
+interactive: the person can click and type in the page. While the page has
+keyboard focus it sees keys first, except two app-critical chords that always
+work: the command palette (the chord `keys.json` binds `app.palette` to —
+`cmd-shift-p` on macOS, `ctrl-shift-p` elsewhere, by default) and the escape
+hatch (`ctrl-alt-shift-escape`). `web.navigate` also writes the address back
+into the pane's mod props, so a pane restored on restart reopens on its last
+address; closing the pane, tab or space drops its web engine.
 
 ## Customize layouts, keys, or mods
 
