@@ -130,7 +130,9 @@ the highlighted line shows where it will land.
   has one or more; closing the last one closes the space (it stays in
   `recent`).
   The + menu opens agents in unnamed tabs. The tab bar follows the
-  agent and shows the shell again after exit. Double-click a tab to set its name.
+  agent and shows the shell again after exit. A web pane's tab shows the
+  page's current domain (reddit.com), following every navigation. Double-click
+  a tab to set its name.
 - A tab can be **settled** (`tab.settle`): put away on this screen, still running;
   `settled` on each tab. The shipped layouts don't use it (they list every
   tab); a mod that does can hide or fold settled tabs. Showing one, or an
@@ -854,7 +856,12 @@ The main ones:
   show a macOS Keychain consent prompt for Chrome Safe Storage). Every web
   command defaults `pane` to the focused pane and fails clearly when the target
   pane has no web engine (no web view rendered in it); while a cookie import
-  runs in a pane, navigation there is refused until it lands.
+  runs in a pane, navigation there is refused until it lands. Every finished
+  navigation — `web.navigate`, in-page link clicks, redirects — writes the
+  address back into the pane's props (panes() carries it as `url`), so the tab
+  bar labels the tab with the page's current domain and a restored pane
+  reopens on its last address; a web pane's header shows no name label (its
+  own toolbar carries the address).
 - Terminals: `terminal.open {argv?, folder?, place?, name?}` (`folder` sets the
   starting directory for tabs and right/down splits, with or without `argv`),
   `terminal.kill {terminal}` (ends the sub-agent tree, stopping at children with a

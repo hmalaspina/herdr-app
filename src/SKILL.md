@@ -197,9 +197,11 @@ interactive: the person can click and type in the page. While the page has
 keyboard focus it sees keys first, except two app-critical chords that always
 work: the command palette (the chord `keys.json` binds `app.palette` to —
 `cmd-shift-p` on macOS, `ctrl-shift-p` elsewhere, by default) and the escape
-hatch (`ctrl-alt-shift-escape`). `web.navigate` also writes the address back
-into the pane's mod props, so a pane restored on restart reopens on its last
-address; closing the pane, tab or space drops its web engine.
+hatch (`ctrl-alt-shift-escape`). Every finished navigation — `web.navigate`,
+in-page link clicks, redirects — writes the address back into the pane's mod
+props (`panes()` exposes it as `url`), so a pane restored on restart reopens on
+its last address and the tab bar labels the tab with the page's current domain;
+closing the pane, tab or space drops its web engine.
 
 ## Customize layouts, keys, or mods
 

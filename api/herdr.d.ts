@@ -224,7 +224,8 @@ export interface PaneScroll {
 export interface PaneInfo {
   pane: string;
   /** null for a mod pane (`pane.split {mod}`): then `mod` names it, and only
-   *  pane, mod, tab, title, name, focused and zoomed are set. */
+   *  pane, mod, tab, title, name, focused, zoomed and movable are set (a web
+   *  pane also carries `url`). */
   terminal: string | null;
   mod?: string;
   tab: string;
@@ -232,6 +233,10 @@ export interface PaneInfo {
   title: string;
   /** The name someone gave it (`pane.rename`), or null. */
   name: string | null;
+  /** A web mod pane's current address, written on every finished navigation
+   *  (web.navigate, in-page link clicks, redirects); null until the first.
+   *  Unset for other panes. The tab bar labels a web pane's tab with its host. */
+  url?: string | null;
   /** Its live folder, and the git branch there. */
   cwd: string | null;
   branch: string | null;
@@ -540,10 +545,11 @@ export type HandleLink = (click: LinkClick) => "handled" | "pass" | Promise<"han
  * The exported View may implement async close(cx) for bounded final cleanup. */
 export function props(): any;
 
-/** Reads a value every mod can see (persisted). */
+/** Reads a value every mod can see (persisted). Live: a copy that read a key
+ *  (in render, a callback or a child) re-renders when that key changes. */
 export function shared(key: string): unknown;
 
-/** Sets a shared value; every mod re-renders so it can react. */
+/** Sets a shared value; the copies that read that key re-render so they can react. */
 export function setShared(key: string, value: unknown): null;
 
 /**

@@ -176,7 +176,41 @@ test("a shell's title never replaces its tab's name", () => {
   expect(label({ name: "", named: false }, undefined)).toBe("Terminal");
 });
 
+test("a web pane's tab shows the page's current domain", () => {
+  const web = { mod: "web", url: "https://www.reddit.com/r/herdr/comments/x" };
+  expect(label({ name: "", named: false }, web)).toBe("reddit.com");
+  expect(label({ name: "", named: false }, { mod: "web", url: "https://example.com/some/page?q=1" })).toBe("example.com");
+  // A name the person gave stays, over the domain.
+  expect(label({ name: "fix login", named: true }, web)).toBe("fix login");
+  // No address yet (a fresh pane, about:blank): today's fallback.
+  expect(label({ name: "", named: false }, { mod: "web" })).toBe("Terminal");
+  expect(label({ name: "", named: false }, { mod: "web", url: null })).toBe("Terminal");
+  expect(label({ name: "", named: false }, { mod: "web", url: "about:blank" })).toBe("Terminal");
+  // Another mod's pane is not a web pane, even with a url prop.
+  expect(label({ name: "", named: false }, { mod: "editor", url: "https://example.com" })).toBe("Terminal");
+});
+
 const sheetSource = await readFile(new URL("../defaults/mods/sheet-tabs/main.js", import.meta.url), "utf8");
+
+// The sheet tab bar shares the tabs mod's label rule: same extraction.
+const sheetLabel = new Function("View", `${sheetSource.replace(/^import .*;\n/gm, "").replace("export default class Tabs", "class Tabs")}; return label;`)(class {});
+
+test("the sheet tab bar labels a web pane's tab with the page's current domain", () => {
+  const web = { mod: "web", url: "https://www.reddit.com/r/herdr/comments/x" };
+  expect(sheetLabel({ name: "", named: false }, web)).toBe("reddit.com");
+  expect(sheetLabel({ name: "", named: false }, { mod: "web", url: "https://example.com/some/page?q=1" })).toBe("example.com");
+  // A name the person gave stays, over the domain.
+  expect(sheetLabel({ name: "fix login", named: true }, web)).toBe("fix login");
+  // No address yet (a fresh pane, about:blank): today's fallback.
+  expect(sheetLabel({ name: "", named: false }, { mod: "web" })).toBe("Terminal");
+  expect(sheetLabel({ name: "", named: false }, { mod: "web", url: null })).toBe("Terminal");
+  expect(sheetLabel({ name: "", named: false }, { mod: "web", url: "about:blank" })).toBe("Terminal");
+  // Another mod's pane is not a web pane, even with a url prop.
+  expect(sheetLabel({ name: "", named: false }, { mod: "editor", url: "https://example.com" })).toBe("Terminal");
+  // The agent live-title logic is untouched.
+  expect(sheetLabel({ name: "", named: false }, claude)).toBe("my-task");
+  expect(sheetLabel({ name: "fix login", named: true }, claude)).toBe("fix login");
+});
 
 function sheetTabs(tabIds: string[], hidden?: string[]) {
   let ids = tabIds;

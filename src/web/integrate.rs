@@ -32,6 +32,11 @@
 //!   normally again as soon as focus moves back to a terminal.
 //! - **Engine removal (E).** [`remove`] drops a closed pane's engine; the
 //!   window hooks it into the pane/tab/space close commands.
+//! - **Navigation notes.** Each engine's navigation delegate posts every
+//!   finished navigation — in-page link clicks and redirects included — to a
+//!   process-wide channel ([`super::macos`]); the window drains it and writes
+//!   the address into the pane's mod props the way `web.navigate` does, so
+//!   the tab label and a restored pane follow the real address.
 
 use std::cell::RefCell;
 use std::rc::Rc;

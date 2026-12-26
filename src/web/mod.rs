@@ -273,6 +273,12 @@ impl Registry {
         self.engines.values().find(|engine| engine.view_ptr() == Some(ptr)).map(Box::as_ref)
     }
 
+    /// The pane id whose engine's platform view is `ptr`, for routing
+    /// asynchronous page reports (a finished navigation) back to their pane.
+    pub fn pane_by_view_ptr(&self, ptr: usize) -> Option<&str> {
+        self.engines.iter().find(|(_, engine)| engine.view_ptr() == Some(ptr)).map(|(pane, _)| pane.as_str())
+    }
+
     pub fn len(&self) -> usize {
         self.engines.len()
     }
@@ -506,6 +512,19 @@ mod tests {
         assert!(registry.by_view_ptr(0x2000).is_none());
         // An engine without a platform view never matches.
         assert!(registry.by_view_ptr(0).is_none());
+    }
+
+    #[test]
+    fn registry_routes_a_view_ptr_to_its_pane() {
+        let mut registry = Registry::new();
+        let mut one = StubEngine::new();
+        one.view = Some(0x1000);
+        registry.insert("pane-1".to_owned(), Box::new(one));
+        registry.insert("pane-2".to_owned(), Box::new(StubEngine::new()));
+        assert_eq!(registry.pane_by_view_ptr(0x1000), Some("pane-1"));
+        assert_eq!(registry.pane_by_view_ptr(0x2000), None);
+        // An engine without a platform view never matches.
+        assert_eq!(registry.pane_by_view_ptr(0), None);
     }
 
     #[test]

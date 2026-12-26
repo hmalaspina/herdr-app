@@ -860,6 +860,18 @@ impl AppWindow {
                 }
             }
         }));
+        // Web views report every finished navigation (in-page link clicks and
+        // redirects included); apply each to the model like web.navigate does.
+        #[cfg(target_os = "macos")]
+        if let Some(notes) = crate::web::macos::take_navigation_receiver() {
+            w._tasks.push(cx.spawn_in(window, async move |this, cx| {
+                while let Ok(note) = notes.recv().await {
+                    if this.update_in(cx, |this, window, cx| this.web_navigated(note, window, cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
         w._tasks.push(cx.spawn_in(window, async move |this, cx| {
             // The terminals come from the core's events (a snapshot, then each
             // change), not from listing them all every tick; machines, which
@@ -2258,8 +2270,8 @@ impl AppWindow {
                     let focused = m.active.as_deref() == Some(pr.id.as_str()) && focused_pane.as_deref() == Some(p.id.as_str());
                     let zoomed = ctx.zoomed.as_deref() == Some(p.id.as_str());
                     // A mod pane: what it shows, no terminal.
-                    if let Some(Content::Mod { name, .. }) = p.content() {
-                        panes.push(json!({ "pane": p.id, "terminal": null, "mod": name, "tab": ctx.id, "title": name, "name": p.title, "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id) }));
+                    if let Some(entry) = mod_pane_entry(p, &ctx.id, focused, zoomed, self.pane_movable(&p.id)) {
+                        panes.push(entry);
                         continue;
                     }
                     let Some(addr) = p.terminal() else { continue };
@@ -3262,6 +3274,22 @@ impl AppWindow {
             .and_then(|tab| tab.root.find(pane))
             .and_then(Node::content)
             .is_some_and(|content| matches!(content, Content::Mod { name, .. } if name == "web"))
+    }
+
+    /// A web view finished a navigation (the macOS navigation delegate's
+    /// note): write the real address into the pane's mod props through the
+    /// same path `web.navigate` uses (step 6D), so the tab label, the panes()
+    /// snapshot and a restored pane follow in-page link clicks and redirects
+    /// too. No-op when the view is unknown or the address is already the
+    /// persisted one; otherwise republish (mods re-render) and persist, the
+    /// same two steps a command's dispatch ends with.
+    #[cfg(target_os = "macos")]
+    fn web_navigated(&mut self, note: crate::web::macos::NavigationNote, window: &mut Window, cx: &mut Context<Self>) {
+        if web_apply_navigation(&mut self.model, note.view, &note.url).is_none() {
+            return;
+        }
+        self.sync(window, cx);
+        self.flush_documents(false, window, cx);
     }
 
     /// Drops the web engines of closed panes (step 6E): removing the registry
@@ -4328,11 +4356,15 @@ impl AppWindow {
                     if let Some(url) = url {
                         match Self::with_web_engine(&target, |engine| engine.navigate(&url)) {
                             // Step 6D: persist the address in the pane's props.
-                            Ok(Ok(())) => web_note_url(&mut self.model, &target, &url),
+                            Ok(Ok(())) => {
+                                web_note_url(&mut self.model, &target, &url);
+                            }
                             Ok(Err(error)) => return self.fail(format!("{error:#}")),
                             // No engine attached yet: the mod opens with its own
                             // props; still persist the address for a restore.
-                            Err(_) => web_note_url(&mut self.model, &target, &url),
+                            Err(_) => {
+                                web_note_url(&mut self.model, &target, &url);
+                            }
                         }
                     }
                     self.model.focus_pane(&target);
@@ -6522,23 +6554,61 @@ fn web_click_js(selector: &str) -> String {
 /// persisted document carries it and a restored pane reopens on it instead of
 /// about:blank: the mod passes `props().url` to `webview()`, which the
 /// provider navigates a fresh engine to on attach. No-op when the pane is
-/// gone, is not a web mod pane, or has no props object yet.
-fn web_note_url(model: &mut crate::model::Model, pane: &str, url: &str) {
+/// gone, is not a web mod pane, or has no props object yet. Answers whether
+/// the address changed, so a repeat note (web.navigate already wrote it)
+/// costs no republish or document write.
+fn web_note_url(model: &mut crate::model::Model, pane: &str, url: &str) -> bool {
     let node = model
         .spaces
         .iter_mut()
         .flat_map(|space| space.tabs.iter_mut())
         .find_map(|tab| tab.root.find_mut(pane));
-    let Some(node) = node else { return };
-    let crate::layout::Kind::Block { content } = &mut node.kind else { return };
-    let Content::Mod { name, props } = content else { return };
+    let Some(node) = node else { return false };
+    let crate::layout::Kind::Block { content } = &mut node.kind else { return false };
+    let Content::Mod { name, props } = content else { return false };
     if name != "web" {
-        return;
+        return false;
     }
     if !props.is_object() {
         *props = json!({});
     }
+    if props["url"] == json!(url) {
+        return false;
+    }
     props["url"] = json!(url);
+    true
+}
+
+/// The panes() entry for a mod pane — what it shows, no terminal — or `None`
+/// when the node is not a mod block. A web pane also carries its current
+/// address (its mod props' `url`, kept live on every navigation, step 6D), so
+/// mods can label it: the tab bar shows the page's domain. Other mods' entries
+/// are byte-for-byte what they were.
+fn mod_pane_entry(p: &crate::layout::Node, tab: &str, focused: bool, zoomed: bool, movable: bool) -> Option<Value> {
+    let Some(Content::Mod { name, props }) = p.content() else { return None };
+    let mut entry = json!({ "pane": p.id, "terminal": null, "mod": name, "tab": tab, "title": name, "name": p.title, "focused": focused, "zoomed": zoomed, "movable": movable });
+    if name == "web" {
+        entry["url"] = props.get("url").cloned().unwrap_or(Value::Null);
+    }
+    Some(entry)
+}
+
+/// Applies one web view navigation note to the model: the pane the view
+/// belongs to (through the engine registry) gets the address written into its
+/// mod props, the way `web.navigate` does (step 6D), and the engine's own
+/// last-address record stays true — in-page navigations bypass
+/// [`crate::web::WebEngine::navigate`]. Returns the pane when the address
+/// changed; `None` when the view is unknown or the address is already the
+/// persisted one.
+fn web_apply_navigation(model: &mut crate::model::Model, view: usize, url: &str) -> Option<String> {
+    let pane = crate::web::integrate::with_registry(|registry| {
+        let pane = registry.pane_by_view_ptr(view)?.to_owned();
+        if let Some(engine) = registry.get_mut(&pane) {
+            engine.set_last_url(Some(url.to_owned()));
+        }
+        Some(pane)
+    })?;
+    web_note_url(model, &pane, url).then_some(pane)
 }
 
 /// The pane ids a tab holds, for dropping their web engines when it closes
@@ -10948,6 +11018,162 @@ export default class Probe extends View { render() { return div().child("probe")
         let other = tab.root.find("p-other").unwrap();
         let Some(crate::layout::Content::Mod { props, .. }) = other.content() else { panic!("other mod") };
         assert_eq!(props, &serde_json::json!({}), "another mod's props are untouched");
+    }
+
+    #[test]
+    fn web_note_url_reports_whether_the_address_changed() {
+        let mut model = web_model();
+        assert!(super::web_note_url(&mut model, "p-web", "https://new.example"));
+        assert!(!super::web_note_url(&mut model, "p-web", "https://new.example"), "the same address is not a change");
+        assert!(super::web_note_url(&mut model, "p-web", "https://other.example"));
+        assert!(!super::web_note_url(&mut model, "p-term", "https://no.example"), "a terminal pane is not a web pane");
+        assert!(!super::web_note_url(&mut model, "p-other", "https://no.example"), "another mod is untouched");
+        assert!(!super::web_note_url(&mut model, "p-gone", "https://no.example"), "a missing pane is a no-op");
+    }
+
+    #[test]
+    fn a_web_panes_entry_carries_its_current_address() {
+        use crate::layout::{Content, Node};
+        let web = Node::block("p-web", Content::Mod { name: "web".into(), props: serde_json::json!({ "url": "https://reddit.com/r/x" }) });
+        let entry = super::mod_pane_entry(&web, "tab", true, false, true).expect("a mod pane entry");
+        assert_eq!(entry["mod"], serde_json::json!("web"));
+        assert_eq!(entry["url"], serde_json::json!("https://reddit.com/r/x"), "the panes() entry carries the address");
+        assert_eq!(entry["focused"], serde_json::json!(true));
+        // No address yet: the key is there, null.
+        let bare = Node::block("p-bare", Content::Mod { name: "web".into(), props: serde_json::Value::Null });
+        let entry = super::mod_pane_entry(&bare, "tab", false, false, false).expect("a mod pane entry");
+        assert_eq!(entry["url"], serde_json::Value::Null);
+        // Another mod's entry is byte-for-byte what it was: no url key.
+        let other = Node::block("p-other", Content::Mod { name: "editor".into(), props: serde_json::json!({}) });
+        let entry = super::mod_pane_entry(&other, "tab", false, false, false).expect("a mod pane entry");
+        assert!(entry.get("url").is_none(), "another mod's entry is unchanged: {entry}");
+        // A terminal pane gets no mod entry.
+        assert!(super::mod_pane_entry(&crate::model::pane("p-term", "t1"), "tab", false, false, false).is_none());
+    }
+
+    /// A web engine stub whose platform view is a fixed address, to drive the
+    /// navigation-note routing without a window or a web view.
+    struct NoteEngine {
+        view: usize,
+        last_url: Option<String>,
+    }
+
+    impl crate::web::WebEngine for NoteEngine {
+        fn attach(&mut self, _: &mut gpui::Window, _: &mut gpui::App) -> anyhow::Result<gpui::NativeView> {
+            anyhow::bail!("no window in tests")
+        }
+        fn native_view(&self) -> Option<&gpui::NativeView> {
+            None
+        }
+        fn view_ptr(&self) -> Option<usize> {
+            Some(self.view)
+        }
+        fn navigate(&mut self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn go_back(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn go_forward(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn reload(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn state(&self) -> crate::web::WebViewState {
+            crate::web::WebViewState::default()
+        }
+        fn evaluate_js(&mut self, _: &str) -> anyhow::Result<async_channel::Receiver<anyhow::Result<String>>> {
+            anyhow::bail!("no web view in tests")
+        }
+        fn screenshot_png(&mut self) -> anyhow::Result<async_channel::Receiver<anyhow::Result<Vec<u8>>>> {
+            anyhow::bail!("no web view in tests")
+        }
+        fn set_cookies(&mut self, _: &[crate::web::Cookie]) -> anyhow::Result<async_channel::Receiver<anyhow::Result<()>>> {
+            anyhow::bail!("no web view in tests")
+        }
+        fn last_url(&self) -> Option<&str> {
+            self.last_url.as_deref()
+        }
+        fn set_last_url(&mut self, url: Option<String>) {
+            self.last_url = url;
+        }
+    }
+
+    #[test]
+    fn a_navigation_note_writes_the_real_address_through_the_registry() {
+        use crate::layout::{Axis, Content, Node};
+        use crate::model::{Model, Tab};
+        // A unique pane id: the registry is thread-local, shared by the tests
+        // on whatever thread they run.
+        let pane = format!("p-note-{}", std::process::id());
+        crate::web::integrate::with_registry(|registry| {
+            registry.insert(pane.clone(), Box::new(NoteEngine { view: 0x1000, last_url: None }));
+        });
+        let mut model = Model::default();
+        let web = Node::block(&pane, Content::Mod { name: "web".into(), props: serde_json::json!({ "url": "https://old.example" }) });
+        let term = crate::model::pane("p-term", "t1");
+        let mut tab = Tab::with_pane("tab", "", term.clone());
+        tab.root = Node::container("tab", Axis::Row, vec![web, term]);
+        model.add_space("space", "", "/work", tab);
+        // An unknown view is a no-op.
+        assert_eq!(super::web_apply_navigation(&mut model, 0x9999, "https://no.example"), None);
+        // The note routes to the pane and writes the props, like web.navigate.
+        assert_eq!(super::web_apply_navigation(&mut model, 0x1000, "https://reddit.com/r/x").as_deref(), Some(pane.as_str()));
+        let node = model.tab("tab").unwrap().root.find(&pane).unwrap();
+        let Some(Content::Mod { props, .. }) = node.content() else { panic!("web pane") };
+        assert_eq!(props["url"], serde_json::json!("https://reddit.com/r/x"));
+        // The engine's own last-address record stays true too.
+        let noted = crate::web::integrate::with_registry(|registry| registry.get(&pane).and_then(|e| e.last_url().map(str::to_owned)));
+        assert_eq!(noted.as_deref(), Some("https://reddit.com/r/x"));
+        // The same address again is not a change (web.navigate already wrote it).
+        assert_eq!(super::web_apply_navigation(&mut model, 0x1000, "https://reddit.com/r/x"), None);
+        // The persisted document carries the address: a restored pane reopens on it.
+        let document = crate::mirror::Document::capture(&model, None);
+        assert!(serde_json::to_string(&document).unwrap().contains("https://reddit.com/r/x"));
+        crate::web::integrate::with_registry(|registry| {
+            registry.remove(&pane);
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn web_navigation_notes_reach_the_model() {
+        in_own_process("web_navigation_notes");
+    }
+
+    /// In the process `in_own_process` started: a finished navigation posted
+    /// to the process-wide channel is applied to the model by the task the
+    /// window spawned for it — the whole chain but the WKWebView itself.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn web_navigation_notes(cx: &mut gpui::TestAppContext) {
+        use crate::layout::{Axis, Content, Node};
+        use crate::model::Tab;
+        if !running_alone("web_navigation_notes") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "export default () => null;", serde_json::json!({ "id": "test", "type": "row", "children": [] }));
+        cx.update(|_, cx| view.update(cx, |this, _| {
+            let web = Node::block("p-web", Content::Mod { name: "web".into(), props: serde_json::json!({}) });
+            let term = crate::model::pane("p-term", "t1");
+            let mut tab = Tab::with_pane("tb1", "", term.clone());
+            tab.root = Node::container("tb1", Axis::Row, vec![web, term]);
+            this.model.add_space("sp1", "", "/tmp", tab);
+            crate::web::integrate::with_registry(|registry| {
+                registry.insert("p-web".to_owned(), Box::new(NoteEngine { view: 0x1000, last_url: None }));
+            });
+        }));
+        // A finished navigation (an in-page link click, say) posts a note.
+        crate::web::macos::navigation_sender()
+            .try_send(crate::web::macos::NavigationNote { view: 0x1000, url: "https://reddit.com/r/x".to_owned() })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |this, _| {
+            let node = this.model.tab("tb1").unwrap().root.find("p-web").unwrap();
+            let Some(Content::Mod { props, .. }) = node.content() else { panic!("web pane") };
+            assert_eq!(props["url"], serde_json::json!("https://reddit.com/r/x"), "the window's task applied the note");
+        }));
     }
 
     #[test]

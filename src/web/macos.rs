@@ -6,7 +6,10 @@
 //! Everything here runs on the main thread. All [`WebEngine`] operations are
 //! implemented; the steps add wiring, not engine operations. Step 6 added the
 //! page background report ([`REPORT_BACKGROUND`]) every engine injects, and
-//! [`WebEngine::view_ptr`] so those reports route back to their engine.
+//! [`WebEngine::view_ptr`] so those reports route back to their engine. A
+//! navigation delegate then posts every finished navigation
+//! ([`NavigationNote`]) — in-page link clicks and redirects included — so the
+//! pane's mod props follow the real address.
 //!
 //! Asynchronous WebKit APIs (JS evaluation, snapshots, cookie writes) take
 //! completion blocks. Step 1 keeps the dependency set unchanged (raw objc2
@@ -389,6 +392,97 @@ fn background_reporter() -> Retained<AnyObject> {
     }
 }
 
+// MARK: Navigation notes
+//
+// A WKWebView also navigates on its own — in-page link clicks, redirects,
+// history swipes — and those never go through [`WebEngine::navigate`], so the
+// pane's mod props (and with them the tab label and the restored address)
+// would go stale. Each engine sets a navigation delegate whose
+// `webView:didFinishNavigation:` posts the view's new address here; the window
+// drains the channel and writes it through the same `web_note_url` path
+// `web.navigate` uses. Same shape as the background reports above: a
+// process-wide channel, a stateless delegate class, one instance per engine.
+
+/// A web view's finished navigation, tagged with the view it came from so the
+/// app can route it to the right pane.
+pub struct NavigationNote {
+    /// The reporting `WKWebView`'s address, as [`WebEngine::view_ptr`] answers.
+    pub view: usize,
+    /// The address the view ended up on (`URL.absoluteString`).
+    pub url: String,
+}
+
+static NAVIGATION_SENDER: OnceLock<async_channel::Sender<NavigationNote>> = OnceLock::new();
+static NAVIGATION_RECEIVER: OnceLock<Mutex<Option<async_channel::Receiver<NavigationNote>>>> = OnceLock::new();
+
+/// The process-wide sender every engine's navigation delegate posts to.
+/// Created on first use; the receiver side is taken once by the window (see
+/// [`take_navigation_receiver`]), so notes never pile up unbound.
+pub(crate) fn navigation_sender() -> &'static async_channel::Sender<NavigationNote> {
+    NAVIGATION_SENDER.get_or_init(|| {
+        let (sender, receiver) = async_channel::unbounded();
+        NAVIGATION_RECEIVER.get_or_init(|| Mutex::new(Some(receiver)));
+        sender
+    })
+}
+
+/// The receiving end of the navigation notes, once. The window spawns the
+/// single task that applies them to the model; `None` when it was already
+/// taken.
+pub fn take_navigation_receiver() -> Option<async_channel::Receiver<NavigationNote>> {
+    navigation_sender();
+    NAVIGATION_RECEIVER.get()?.lock().unwrap_or_else(|poison| poison.into_inner()).take()
+}
+
+/// Creates the object a web view calls when a navigation finishes.
+/// Stateless — the callback reads the view's own URL and tags the note with
+/// the view's address — so one class serves every engine. `WKWebView` holds
+/// its `navigationDelegate` weakly, so each engine retains its own instance
+/// ([`WebEngineMacos`]) for exactly as long as the view lives.
+fn navigation_delegate() -> Retained<AnyObject> {
+    extern "C" fn finished(_this: &AnyObject, _: Sel, web_view: *mut AnyObject, _navigation: *mut AnyObject) {
+        // SAFETY: WebKit calls the delegate on the main thread with a live
+        // WKWebView (nil is dropped below); the URL is copied immediately,
+        // within the caller's autorelease pool.
+        unsafe {
+            if web_view.is_null() {
+                return;
+            }
+            let ns_url: *mut AnyObject = msg_send![web_view, URL];
+            let url = if ns_url.is_null() {
+                String::new()
+            } else {
+                string_value(msg_send![ns_url, absoluteString])
+            };
+            if url.is_empty() {
+                return;
+            }
+            navigation_sender().try_send(NavigationNote { view: web_view as usize, url }).ok();
+        }
+    }
+
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    let class = CLASS.get_or_init(|| {
+        let mut builder = ClassBuilder::new(c"HerdrWebNavigationDelegate", class!(NSObject))
+            .expect("the class is only registered here");
+        // SAFETY: the function matches the signature of
+        // `-webView:didFinishNavigation:`.
+        unsafe {
+            builder.add_method(
+                sel!(webView:didFinishNavigation:),
+                finished as extern "C" fn(_, _, _, _),
+            );
+        }
+        builder.register()
+    });
+    // SAFETY: the class was built from `NSObject` above; alloc/init is the
+    // plain NSObject creation.
+    unsafe {
+        let delegate: Allocated<AnyObject> = msg_send![*class, alloc];
+        msg_send![delegate, init]
+    }
+}
+
 // MARK: Foundation helpers
 
 /// Foundation's exported cookie property keys and same-site policy values,
@@ -587,6 +681,10 @@ pub struct WebEngineMacos {
     data_store_identifier: String,
     native_view: Option<NativeView>,
     last_url: Option<String>,
+    /// Retained only for its lifetime: `WKWebView.navigationDelegate` is
+    /// weak, so the engine holds its delegate here, declared after
+    /// `web_view` so the view drops first.
+    _navigation_delegate: Retained<AnyObject>,
 }
 
 impl WebEngineMacos {
@@ -666,12 +764,19 @@ impl WebEngineMacos {
                 setValue: &*draws_background,
                 forKey: &*ns_string("drawsBackground")?
             ];
+            // Every finished navigation — in-page link clicks and redirects
+            // included — is reported (see NavigationNote), so the pane's
+            // props stay on the real address. WKWebView holds the delegate
+            // weakly; the engine retains it in a struct field.
+            let delegate = navigation_delegate();
+            let _: () = msg_send![&*web_view, setNavigationDelegate: &*delegate];
             Ok(Self {
                 web_view,
                 data_store,
                 data_store_identifier: data_store_identifier.to_owned(),
                 native_view: None,
                 last_url: None,
+                _navigation_delegate: delegate,
             })
         }
     }

@@ -772,6 +772,63 @@ fn windows_tab_buttons_use_matching_vector_icons(cx: &mut TestAppContext) {
     }
 }
 
+/// A space whose four tabs lead with a web pane (domain, named, terminal, no
+/// address yet), for the tab-bar label tests of both shipped tab bars.
+fn web_tab_fixture(values: &mut BTreeMap<String, Value>) {
+    let tab = |id: &str, name: &str, named: bool, active: bool| json!({
+        "id": id, "index": 1, "name": name, "named": named, "active": active,
+        "status": null, "panes": 1, "zoomed": false, "settled": false,
+        "settled_at": null, "changed_at": null, "working_since": null,
+    });
+    values.insert("spaces".into(), json!([{
+        "id": "s1", "index": 1, "name": "Local", "folder": "/fixture/project", "machine": null,
+        "branch": "main", "active": true, "status": null,
+        "tabs": [
+            tab("tab1", "", false, true),
+            tab("tab2", "fix login", true, false),
+            tab("tab3", "", false, false),
+            tab("tab4", "", false, false),
+        ],
+    }]));
+    let bash = json!({"key":"bash","name":"bash","icon":null,"tint":true,"tile":"#334455","color":"#aabbcc","shell":true,"agent":false});
+    values.insert("panes".into(), json!([
+        {"pane":"p-web","terminal":null,"mod":"web","tab":"tab1","title":"web","name":null,"url":"https://www.reddit.com/r/herdr","focused":true,"zoomed":false,"movable":false},
+        {"pane":"p-web2","terminal":null,"mod":"web","tab":"tab2","title":"web","name":null,"url":"https://example.com/page","focused":false,"zoomed":false,"movable":false},
+        {"pane":"p-term","terminal":"t1","tab":"tab3","title":"Build","name":null,"cwd":"/fixture/project","branch":"main","status":null,"app":null,"program":bash,"focused":false,"zoomed":false,"movable":false},
+        {"pane":"p-web3","terminal":null,"mod":"web","tab":"tab4","title":"web","name":null,"url":null,"focused":false,"zoomed":false,"movable":false},
+    ]));
+}
+
+/// The label assertions both shipped tab bars must satisfy.
+fn assert_web_tab_labels(tree: &str) {
+    assert!(tree.contains("text \"reddit.com\""), "a web tab shows the page's domain: {tree}");
+    assert!(tree.contains("text \"fix login\""), "a named tab keeps its name: {tree}");
+    assert!(!tree.contains("text \"example.com\""), "the named web tab does not show the domain: {tree}");
+    assert!(tree.contains("text \"bash\""), "a terminal tab is unchanged: {tree}");
+    assert!(tree.contains("text \"Terminal\""), "a web pane with no address yet keeps the old fallback: {tree}");
+}
+
+#[gpui::test]
+fn a_web_panes_tab_shows_its_domain_and_a_named_one_keeps_its_name(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    web_tab_fixture(&mut values);
+    let tree = describe_with_values(cx, &staged, "mods/tabs", values, None).unwrap();
+    assert_web_tab_labels(&tree);
+}
+
+#[gpui::test]
+fn the_sheet_tab_bar_labels_a_web_panes_tab_with_its_domain(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    web_tab_fixture(&mut values);
+    let tree = describe_with_values(cx, &staged, "mods/sheet-tabs", values, None).unwrap();
+    assert!(tree.contains("tab-tab1"), "the tabs render at all: {tree}");
+    assert_web_tab_labels(&tree);
+}
+
 #[gpui::test]
 fn font_pickers_contain_scroll_on_the_wrapper(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
@@ -1216,6 +1273,50 @@ fn pane_header_divider_faces_the_terminal(cx: &mut TestAppContext) {
         assert!(head.contains(&format!(".border_{edge}[Number(1.0)]")), "{position}: {head}");
         assert!(!head.contains(&format!(".border_{outside}[")), "{position}: {head}");
     }
+}
+
+/// Three panes for the header name-label tests of both shipped pane headers:
+/// a web mod pane, another mod pane, and a terminal pane.
+fn header_panes_fixture() -> Value {
+    let bash = json!({"key":"bash","name":"bash","icon":null,"tint":true,"tile":"#334455","color":"#aabbcc","shell":true,"agent":false});
+    json!([
+        {"pane":"p-web","terminal":null,"mod":"web","tab":"tab1","title":"web","name":null,"url":"https://reddit.com","focused":true,"zoomed":false,"movable":false},
+        {"pane":"p-editor","terminal":null,"mod":"editor","tab":"tab1","title":"editor","name":null,"focused":false,"zoomed":false,"movable":false},
+        {"pane":"p-term","terminal":"t1","tab":"tab1","title":"Build","name":null,"cwd":"/fixture/project","branch":"main","status":null,"app":null,"program":bash,"focused":false,"zoomed":false,"movable":false},
+    ])
+}
+
+/// Both shipped pane headers must show no name label for a web pane and keep
+/// every other pane's label.
+fn assert_header_name_labels(cx: &mut TestAppContext, staged: &Staged, entry: &str) {
+    let panes = header_panes_fixture();
+    for (pane, shown) in [("p-web", ""), ("p-editor", "editor"), ("p-term", "bash")] {
+        let mut p = props();
+        p["pane"] = json!(pane);
+        let mut values = fixture(true, p, updates("current", "current"));
+        values.insert("panes".into(), panes.clone());
+        let tree = describe_with_values(cx, staged, entry, values, None).unwrap();
+        assert!(tree.contains(&format!("pane-head-{pane}")), "the header frame still renders: {tree}");
+        if shown.is_empty() {
+            assert!(!tree.contains("text \"web\""), "a web pane header shows no name label: {tree}");
+        } else {
+            assert!(tree.contains(&format!("text \"{shown}\"")), "a {pane} header keeps its name label: {tree}");
+        }
+    }
+}
+
+#[gpui::test]
+fn a_web_pane_header_shows_no_name_label_but_other_panes_keep_theirs(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    assert_header_name_labels(cx, &staged, "mods/pane");
+}
+
+#[gpui::test]
+fn the_sheet_pane_header_shows_no_name_label_for_a_web_pane(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    assert_header_name_labels(cx, &staged, "mods/sheet-pane");
 }
 
 #[gpui::test]
