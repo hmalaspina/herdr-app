@@ -219,6 +219,8 @@ fn main() {
             settings::note_fonts(cx.text_system().all_font_names());
             settings::load_home_fonts(cx);
             mods::init(cx);
+            // Step 2 of the web panel design: mods can render webview(...).
+            web::integrate::install();
             // Not restarted for it: the update goes in when the app quits.
             cx.on_app_quit(|cx| {
                 if let Some(active) = wsl::active()

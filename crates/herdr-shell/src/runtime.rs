@@ -17,8 +17,9 @@ use anyhow::{Result, anyhow};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClipboardItem, Corners, Edges, Element, ElementId,
     Entity, GlobalElementId, Hitbox, Hsla, InspectorElementId, InteractiveElement, IntoElement,
-    LayoutId, PaintQuad, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement,
-    Styled, StyledText, WeakEntity, Window, div, px, relative, rems, transparent_black,
+    LayoutId, NativeView, PaintQuad, ParentElement, Pixels, Point, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, WeakEntity, Window, div, px, relative, rems,
+    transparent_black,
 };
 use gpui_base::{
     Button, ColorTokens, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun,
@@ -497,6 +498,48 @@ pub fn exit_handler() -> Option<ExitHandler> {
 /// behind pointing at state it owned.
 pub fn clear_exit_handler() {
     EXIT_HANDLER.with(|installed| *installed.borrow_mut() = None);
+}
+
+/// HERDR: the host-provided native web view behind a `webview()` element.
+///
+/// The shell cannot own a web engine — the engine is a live platform view
+/// created by the host (the app), which keeps one per pane key in its own
+/// registry. What the shell needs at materialize time is only the view
+/// handle, so the host installs one closure, process-wide on the main thread,
+/// that answers it: given the pane key and initial URL a script passed to
+/// `webview(...)`, create or reuse the engine, attach it to this window
+/// exactly once, and return its [`NativeView`]. `None` means the host could
+/// not provide a view (unsupported platform, attach failure); the element
+/// then renders an empty placeholder.
+///
+/// Same shape as [`on_exit_request`]: a thread-local because the VM and
+/// GPUI's `App` are both main-thread only, cloned out rather than borrowed
+/// across the call so a provider that reinstalls itself cannot panic on the
+/// outstanding borrow.
+pub type WebViewProvider =
+    Rc<dyn Fn(&str, Option<&str>, &mut Window, &mut App) -> Option<NativeView>>;
+
+thread_local! {
+    static WEB_VIEW_PROVIDER: RefCell<Option<WebViewProvider>> = const { RefCell::new(None) };
+}
+
+/// HERDR: installs what a `webview()` element renders. Replaces any previous
+/// provider.
+pub fn on_web_view_provider(
+    provider: impl Fn(&str, Option<&str>, &mut Window, &mut App) -> Option<NativeView> + 'static,
+) {
+    WEB_VIEW_PROVIDER.with(|installed| *installed.borrow_mut() = Some(Rc::new(provider)));
+}
+
+/// HERDR: the installed provider, if the host installed one.
+pub fn web_view_provider() -> Option<WebViewProvider> {
+    WEB_VIEW_PROVIDER.with(|installed| installed.borrow().clone())
+}
+
+/// HERDR: forgets the installed provider. A host that goes away should not
+/// leave one behind pointing at state it owned.
+pub fn clear_web_view_provider() {
+    WEB_VIEW_PROVIDER.with(|installed| *installed.borrow_mut() = None);
 }
 
 /// A failure reported over an interface that still works.

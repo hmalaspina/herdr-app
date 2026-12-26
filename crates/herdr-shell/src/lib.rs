@@ -123,8 +123,8 @@ pub use host_modules::{
 pub use metrics::RuntimeMetrics;
 pub use root::{DialogOptions, ShellRoot, ToastLevel, ToastRequest};
 pub use runtime::{
-    ExitHandler, ExitRequest, clear_exit_handler, failure_surface, on_exit_request,
-    resolve_app_root,
+    ExitHandler, ExitRequest, WebViewProvider, clear_exit_handler, clear_web_view_provider,
+    failure_surface, on_exit_request, on_web_view_provider, resolve_app_root, web_view_provider,
 };
 pub use scope::{ScopePhase, with_current, with_current_app};
 pub use snapshot::RenderSnapshot;

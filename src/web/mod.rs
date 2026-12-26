@@ -24,6 +24,9 @@
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+/// Step 2 wiring: installs the herdr-shell provider that renders a mod's
+/// `webview(...)` element from this registry.
+pub mod integrate;
 
 use anyhow::Result;
 use gpui::{App, NativeView, Window};

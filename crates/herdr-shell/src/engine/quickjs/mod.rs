@@ -1123,6 +1123,8 @@ pub(crate) mod exports {
         "div",
         "svg",
         "image",
+        // HERDR: the embedded native web view; the host provides the engine.
+        "webview",
         // GPUI's own lazy lists. Base's virtual lists live in `gpui-base`;
         // these are GPUI's, and are exported where `div` is.
         "list",
@@ -7158,6 +7160,11 @@ globalThis.__gpui = (() => {
     v_flex: () => element(__v_flex()),
     svg: (path) => element(__svg(String(path))),
     image: (path) => element(__image(String(path))),
+    // HERDR: an embedded native web view. The pane key names the host's
+    // engine; the URL is optional and only applied when the host first
+    // attaches that engine.
+    webview: (pane, url) =>
+      element(__webview(String(pane), url === undefined || url === null ? null : String(url))),
     PathBuilder: {
       fill: () => pathBuilder(true, 0),
       stroke: (width) => pathBuilder(false, finitePositive(width, "stroke width")),
@@ -7623,6 +7630,34 @@ impl ShellRuntime {
             )?;
             text_constructor(&globals, "__svg", runtime.clone(), Component::Svg)?;
             text_constructor(&globals, "__image", runtime.clone(), Component::Image)?;
+            // HERDR: the embedded web view. Unlike the text constructors this
+            // retains a record: the pane key gets-or-creates one entity handle
+            // (entities::EntityStore::web_view_handle), so a re-render with the
+            // same key keeps the same handle and the host reuses its engine.
+            let web_view_runtime = runtime.clone();
+            globals.set(
+                "__webview",
+                Func::from(
+                    move |ctx: Ctx<'_>, pane: String, url: Option<String>| -> JsResult<SpecId> {
+                        if pane.is_empty() {
+                            return Err(Exception::throw_type(
+                                &ctx,
+                                "webview(pane) needs a non-empty string pane key",
+                            ));
+                        }
+                        let runtime = upgrade(&web_view_runtime, &ctx)?;
+                        let handle = runtime
+                            .entities()
+                            .web_view_handle(
+                                pane,
+                                url,
+                                crate::scope::current_application_generation(),
+                            )
+                            .map_err(|_| entity_api::entity_limit_reached(&ctx))?;
+                        Ok(runtime.push_component(Component::WebView(handle)))
+                    },
+                ),
+            )?;
             text_constructor(
                 &globals,
                 "__accordion",

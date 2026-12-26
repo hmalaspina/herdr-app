@@ -264,6 +264,13 @@ pub(crate) enum Component {
     Textarea(crate::entities::EntityHandle),
     // HERDR: source-code editor element, backed by retained EditorState.
     Editor(crate::entities::EntityHandle),
+    /// HERDR: an embedded native web view, addressed by its entity handle for
+    /// the same reason as [`Component::Editor`]: the engine is what identifies
+    /// it, and the engine outlives the description. The handle names a
+    /// retained record holding the pane key the script gave `webview(...)`;
+    /// the engine itself belongs to the host, which the materialize arm asks
+    /// through the installed web view provider (see [`crate::runtime`]).
+    WebView(crate::entities::EntityHandle),
 
     /// A spinbutton frame over the same `InputState` a [`Component::Input`]
     /// holds: there is no numeric state type, only a text state carrying a
@@ -688,6 +695,8 @@ impl Component {
             Component::Textarea(_) => "Textarea",
             // HERDR: source editor in spec diagnostics.
             Component::Editor(_) => "Editor",
+            // HERDR: embedded web view in spec diagnostics.
+            Component::WebView(_) => "webview",
             Component::NumberInput(_) => "NumberInput",
             Component::OtpInput(_) => "OtpInput",
             Component::Svg(_) => "svg",
@@ -1392,6 +1401,8 @@ impl SpecArena {
             | Component::Textarea(handle)
             // HERDR: editor handles also participate in retained-state reachability.
             | Component::Editor(handle)
+            // HERDR: web view handles likewise.
+            | Component::WebView(handle)
             | Component::NumberInput(handle)
             | Component::OtpInput(handle) => out.push_str(&format!(" #{handle}")),
             _ => {}

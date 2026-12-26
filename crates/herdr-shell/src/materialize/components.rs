@@ -42,6 +42,8 @@ pub(super) mod tabs;
 pub(super) mod textarea;
 // HERDR: code-editor surface.
 pub(super) mod editor;
+// HERDR: embedded native web view surface.
+pub(super) mod webview;
 pub(super) mod toggle;
 pub(super) mod tooltip;
 pub(super) mod virtual_list;

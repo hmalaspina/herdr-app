@@ -95,6 +95,27 @@ enum Record {
         application: Option<Rc<ApplicationGeneration>>,
         subscriptions: Vec<Subscription>,
     },
+    /// HERDR: an embedded native web view, retained by the pane key the script
+    /// gave `webview(...)`.
+    ///
+    /// The record holds only what the shell knows: the pane key and the
+    /// initial URL. The engine itself — a live platform web view — belongs to
+    /// the host, which keeps one per pane key in its own registry and lends
+    /// the shell its `NativeView` through the installed web view provider
+    /// ([`crate::runtime::on_web_view_provider`]). Retaining the record here
+    /// is what keeps the handle stable across snapshot rebuilds: a re-render
+    /// that calls `webview(...)` with the same pane key gets the same handle
+    /// back, so the host reuses the same engine instead of creating a new
+    /// web view every frame.
+    WebView {
+        /// The pane key the script passed to `webview(...)`; the host keys
+        /// its engine registry by it.
+        pane: String,
+        /// The initial URL the script passed, applied by the host when it
+        /// first attaches the engine for this pane key.
+        url: Option<String>,
+        application: Option<Rc<ApplicationGeneration>>,
+    },
     /// A calendar's month, view and selected date.
     ///
     /// Retained because the month a script is looking at outlives the frame
@@ -321,6 +342,8 @@ impl EntityStore {
             Record::Textarea { .. } => Some("TextareaState"),
             // HERDR: expose the distinct code-editor handle type.
             Record::Editor { .. } => Some("EditorState"),
+            // HERDR: expose the distinct web view handle type.
+            Record::WebView { .. } => Some("WebView"),
             Record::Calendar { .. } => Some("CalendarState"),
             Record::Slider { .. } => Some("SliderState"),
             Record::Otp { .. } => Some("OtpState"),
@@ -521,6 +544,46 @@ impl EntityStore {
                 ..
             }) => (font_family.clone(), *font_size),
             _ => (None, None),
+        }
+    }
+
+    /// HERDR: the handle of the retained web view record for `pane`, creating
+    /// it on first use.
+    ///
+    /// Get-or-create rather than always-create because `webview(...)` runs on
+    /// every render: a fresh record per call would mint a fresh handle per
+    /// frame, and the host would have no stable key to retain its engine by.
+    /// Two calls with the same pane key share one record — which is the point:
+    /// the host keeps one engine per pane key, so the shell must hand it one
+    /// handle per pane key. `url` is recorded only at creation; the host
+    /// applies it when it first attaches the engine, and later renders do not
+    /// re-navigate the page.
+    pub(crate) fn web_view_handle(
+        &mut self,
+        pane: String,
+        url: Option<String>,
+        application: Option<Rc<ApplicationGeneration>>,
+    ) -> Result<EntityHandle, EntityLimitError> {
+        for (id, stored) in &self.records {
+            if let Record::WebView { pane: found, .. } = &stored.record
+                && found == &pane
+            {
+                return Ok((u64::from(self.id) << STORE_SHIFT) | u64::from(*id));
+            }
+        }
+        self.push(Record::WebView {
+            pane,
+            url,
+            application,
+        })
+    }
+
+    /// HERDR: the pane key and initial URL behind a web view handle, if it is
+    /// still live and belongs here.
+    pub fn web_view(&self, handle: EntityHandle) -> Option<(String, Option<String>)> {
+        match self.record(handle) {
+            Some(Record::WebView { pane, url, .. }) => Some((pane.clone(), url.clone())),
+            _ => None,
         }
     }
 
@@ -1077,6 +1140,8 @@ impl EntityStore {
                 }
                 // HERDR: unload editors and their subscriptions with the owning mod.
                 | Record::Editor { application: owner, .. }
+                // HERDR: unload web view records with the owning mod.
+                | Record::WebView { application: owner, .. }
                 | Record::Slider {
                     application: owner, ..
                 }
@@ -1444,6 +1509,53 @@ fn editor_style() -> InputEditorStyle {
 
 #[cfg(test)]
 mod tests {
+    /// HERDR: a pane key gets-or-creates one retained web view record, so a
+    /// re-render that calls `webview(...)` again keeps the same handle — which
+    /// is what lets the host reuse its engine instead of creating a web view
+    /// per frame.
+    #[test]
+    fn a_web_view_handle_is_stable_per_pane_key() {
+        let mut store = super::EntityStore::try_new().expect("store");
+        let first = store
+            .web_view_handle(
+                "pane-a".to_owned(),
+                Some("https://example.com".to_owned()),
+                None,
+            )
+            .expect("handle");
+        // Same key again — as a re-render would call it — returns the same
+        // handle and keeps the first call's initial URL.
+        let again = store
+            .web_view_handle("pane-a".to_owned(), None, None)
+            .expect("handle");
+        assert_eq!(first, again);
+        assert_eq!(
+            store.web_view(first),
+            Some(("pane-a".to_owned(), Some("https://example.com".to_owned())))
+        );
+        assert_eq!(store.kind(first), Some("WebView"));
+        // A different key is a different record.
+        let other = store
+            .web_view_handle("pane-b".to_owned(), None, None)
+            .expect("handle");
+        assert_ne!(first, other);
+        assert_eq!(store.web_view(other), Some(("pane-b".to_owned(), None)));
+        // A handle from another store never resolves here.
+        let mut stranger = super::EntityStore::try_new().expect("store");
+        let foreign = stranger
+            .web_view_handle("pane-a".to_owned(), None, None)
+            .expect("handle");
+        assert_eq!(store.web_view(foreign), None);
+        // Releasing the handle drops the record; the next call re-creates it.
+        assert!(store.release(first));
+        assert_eq!(store.web_view(first), None);
+        let recreated = store
+            .web_view_handle("pane-a".to_owned(), None, None)
+            .expect("handle");
+        assert_ne!(first, recreated, "ids are never reused");
+        assert_eq!(store.web_view(recreated), Some(("pane-a".to_owned(), None)));
+    }
+
     #[gpui::test]
     fn an_input_paints_with_the_palette_that_is_current_not_the_one_it_was_built_under(
         cx: &mut gpui::TestAppContext,

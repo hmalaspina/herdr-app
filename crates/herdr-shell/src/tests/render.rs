@@ -2387,6 +2387,51 @@ export default class BrandImage extends View {
     draw(&mut context, &view);
 }
 
+/// HERDR: an embedded web view keeps one retained handle across snapshot
+/// rebuilds — the same pane key must not mint a fresh handle per render,
+/// because the host retains its engine by that key — and materializes to a
+/// placeholder when the host installed no web view provider.
+#[gpui::test]
+fn a_web_view_keeps_its_handle_across_renders(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+    let source = r#"
+import { div, View, webview } from "gpui-kit";
+export default class WebPanel extends View {
+  render(cx) { return div().child(webview("pane-1", "https://example.com").size(28)); }
+}
+"#;
+    let view_type = runtime.load_source("web-panel.js", source).expect("load");
+    let window = cx.add_window(|_, _| Empty);
+    let mut context = VisualTestContext::from_window(*window.deref(), cx);
+    let object = context
+        .update(|window, cx| runtime.instantiate(&view_type, window, cx))
+        .expect("instantiate");
+    let first = context
+        .update(|window, cx| runtime.render_to_spec(&object, None, window, cx))
+        .expect("render");
+    assert!(first.contains("webview #"), "{first}");
+    // A rebuild re-runs the script; the same pane key keeps its handle.
+    let second = context
+        .update(|window, cx| runtime.render_to_spec(&object, None, window, cx))
+        .expect("render");
+    let handle = |tree: &str| {
+        tree.split("webview #")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        handle(&first),
+        handle(&second),
+        "one pane key must retain one handle across renders: {first} vs {second}"
+    );
+    // Materialize with no host provider installed: the placeholder draws.
+    let view = context.update(|_, cx| cx.new(|_| ScriptView::new(runtime, object)));
+    draw(&mut context, &view);
+}
+
 #[gpui::test]
 fn an_external_link_survives_the_script_render(cx: &mut TestAppContext) {
     cx.update(crate::init);

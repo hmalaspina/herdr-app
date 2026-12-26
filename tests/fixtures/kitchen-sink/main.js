@@ -4,6 +4,7 @@ import {
   div,
   svg,
   image,
+  webview,
   list,
   uniform_list,
   PathBuilder,
@@ -854,6 +855,8 @@ export default class KitchenSink extends View {
           .gap(4)
           .child(svg("icon.svg").size(16).spin(1200))
           .child(image("pixel.png").size(16).loop("opacity", { from: 0.5, to: 1, period: 1000 }))
+          // No host web view provider in the headless run: renders the placeholder.
+          .child(webview("ks-webview", "https://example.com").w(64).h(32))
           .child(div().frames(["-", "\\", "|", "/"], 100))
           .child(window.paint_path(fillPath, grad).size(24))
           .child(window.paint_path(strokePath, "#38bdf8").size(24))

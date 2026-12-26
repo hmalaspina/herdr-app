@@ -20341,6 +20341,25 @@ declare module "gpui-kit" {
    */
   export function image(path: string): NativeElement;
 
+  /**
+   * An embedded native web view, rendered inside the element's bounds.
+   *
+   * HERDR extension: the web engine is provided by the host application,
+   * which keeps one engine per pane key and retains it across re-renders —
+   * calling `webview` again with the same key shows the same page, not a
+   * fresh view. The view is composited beneath the GPUI content, so elements
+   * painted after it cover it; mouse and keyboard go to the page while it is
+   * under the pointer or focused.
+   *
+   * @param pane Stable key naming the host's engine for this panel (the pane
+   *   id, for a panel that lives in a pane). Required and non-empty; two
+   *   `webview` calls with the same key share one engine.
+   * @param url  Optional initial URL, applied only when the host first
+   *   attaches the engine for this key — later renders do not re-navigate
+   *   the page. Bare hosts are prefixed with `https://` by the host.
+   */
+  export function webview(pane: string, url?: string): NativeElement;
+
   /** The visible items, as a half-open `[start, end)` interval. */
   export interface ItemRange {
     start: number;
