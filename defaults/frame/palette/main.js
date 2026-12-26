@@ -35,7 +35,6 @@ const NAMED = [
   ["pane.zoom", {}, "Pane", "Zoom pane", "maximize fullscreen"],
   ...["left", "right", "up", "down"].map((d) => ["pane.go", { direction: d }, "Pane", `Focus pane ${d}`, "move go"]),
   ...["left", "right", "up", "down"].map((d) => ["pane.swap", { direction: d }, "Pane", `Swap pane ${d}`, "move"]),
-  ["web.open", {}, "Web", "Open web pane", "browser web view page url"],
   ["web.screenshot", {}, "Web", "Screenshot web pane", "capture png image"],
   ["space.new", {}, "Space", "New space", "workspace"],
   ["space.rename", {}, "Space", "Rename space", "workspace"],
@@ -72,8 +71,11 @@ const HIDDEN = new Set([
   "layout.show", "layout.hide", "layout.resize", "layout.select", "mod.open", "overlay.close",
   "tab.settle", "tab.unsettle",
   // Web commands an agent drives with arguments a list cannot supply (or whose
-  // reply only a `herdr-app do` caller reads).
-  "web.navigate", "web.eval", "web.click", "web.state", "web.cookies.import",
+  // reply only a `herdr-app do` caller reads). web.open is here too: its
+  // palette entry ("Open web pane") is declared by the shipped web mod's own
+  // mod.json palette list, and this keeps the dynamic fallback from adding a
+  // second, generically titled one beside it.
+  "web.open", "web.navigate", "web.eval", "web.click", "web.state", "web.cookies.import",
   "app.palette", "app.hide", "app.hide_others", "app.show_all", "app.theme", "app.settings",
 ]);
 

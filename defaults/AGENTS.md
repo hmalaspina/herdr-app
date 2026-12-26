@@ -33,10 +33,12 @@ from the same parts you have.
 You can: rearrange and restyle the whole window (layouts), rebind any key,
 write panels (mods) that list, filter and act on spaces, tabs, agents
 and terminals, open dialogs, popups and floating blocks, show a live
-terminal inside a block, run any app command, run programs (`exec`) and
-fetch URLs, keep state per mod or shared between mods, animate natively.
+terminal inside a block, embed a live web page with the `webview()`
+element, run any app command, run programs (`exec`) and fetch URLs, keep
+state per mod or shared between mods, animate natively.
 
-You can't: use HTML, CSS, a web view, Node APIs or `setTimeout`; draw
+You can't: write HTML or CSS, use Node APIs or `setTimeout` (a web page
+comes in through `webview()` only — you never write its markup); draw
 outside your block except through overlays; change how a terminal itself
 draws text; read or change other mods' code at run time.
 
@@ -828,10 +830,13 @@ The main ones:
   On cores older than 0.1.13, Herdr ends hidden children too, stopping at
   children with a pane or `herdr.space` label.
 - Web panes: `web.open {url?, pane?, direction?}` (open a pane hosting the
-  shipped `web` mod with props {url}: when the target pane already shows a web
-  view, reuse it — navigate it to url when given, and focus it — otherwise
-  split it in `direction`, "right" default or "down"; bare hosts get https://;
-  for a whole new tab, `tab.new {mod: "web", props: {url}}`),
+  shipped `web` mod with props {url} — a browser panel with a URL bar and
+  back/forward/reload buttons around the page, listed in the palette as
+  "Open web pane" through the mod's own mod.json entry. When the target pane
+  already shows a web view, reuse it — navigate it to url when given, and
+  focus it — otherwise split it in `direction`, "right" default or "down";
+  bare hosts get https://; for a whole new tab,
+  `tab.new {mod: "web", props: {url}}`),
   `web.navigate {url, pane?}` (normalized url),
   `web.eval {js, pane?}` (replies with the result's string description),
   `web.click {selector, pane?}` (clicks the element matching the CSS selector;
@@ -1426,6 +1431,18 @@ indent and the spacing of the indent guides. Set `hard_tabs: true` to insert
 literal tabs. The text renderer chooses the displayed width of tab characters.
 Once a file's style is known, call `state.set_tab_size(4, false)`.
 A viewer opens beside the shell as a pane: `pane.split {direction, mod, props: { file }}`.
+`webview(pane, url?)` embeds a native web view (WebKit on macOS) filling the
+element's bounds. `pane` is a stable, non-empty key naming the host's engine —
+the pane id for a panel that lives in a pane; two calls with the same key
+share one engine, retained across re-renders (the same key shows the same
+page, never a fresh view). `url` is the initial address, applied only when
+the engine first attaches, bare hosts getting `https://`. The page takes
+mouse and keyboard while under the pointer or focused; elements painted after
+it (palettes, dialogs) cover it. A panel mod finds its pane id in `panes()`
+(mod panes list their `mod` name; `props()` carries only what the opener
+passed) — see the shipped `web` mod, a browser pane with a URL bar and
+back/forward/reload buttons. Drive the page with the `web.*` commands
+(## Commands). Headless runs (`herdr-app check`) render a placeholder.
 The full surface is in `gpui-kit.d.ts` next to this file.
 
 ### The `herdr` module

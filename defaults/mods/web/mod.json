@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "Web",
+  "palette": [
+    { "title": "Open web pane", "command": "web.open", "args": {}, "group": "Web", "words": "browser web view page url" }
+  ]
+}
