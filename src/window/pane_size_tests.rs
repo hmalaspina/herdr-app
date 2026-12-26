@@ -235,3 +235,78 @@ fn hidden_tabs_follow(cx: &mut gpui::TestAppContext) {
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(dims(cx), with_gap, "hidden tabs must have been sized as their panes draw them");
 }
+
+#[test]
+fn a_web_pane_frame_mounts_no_header_row() {
+    in_own_process("web_pane_no_header");
+}
+
+#[gpui::test]
+fn web_pane_no_header(cx: &mut gpui::TestAppContext) {
+    use gpui::{px, size, Background};
+    use serde_json::json;
+    if !running_alone("web_pane_no_header") { return; }
+    // A framed tab whose pane frame fixes a 32px header row held by a green probe mod.
+    let layout = json!({"id": "context", "type": "block", "content": {"tab": "active", "pane": {
+        "header": {"height": 32, "content": {"mod": "header-probe"}}
+    }}});
+    let probe = "import { View, div } from 'gpui-kit'; export default class Probe extends View { render() { return div().size_full().bg('#00ff00'); } }";
+    let (view, cx) = open_window(cx, "header-probe", probe, layout);
+    // The pane content mod named "web" paints red: the gate keys on the mod name, so
+    // this probe stands in for the shipped web panel. Its folder is scanned already
+    // (the shipped defaults), and copies read main.js when they load — after this
+    // overwrite, like the settings test rewrites frame/settings.
+    let web_folder = crate::mods::app_dir().join("mods").join("web");
+    std::fs::write(web_folder.join("main.js"), "import { View, div } from 'gpui-kit'; export default class Web extends View { render() { return div().size_full().bg('#ff0000'); } }").unwrap();
+    view.update_in(cx, |this, window, cx| {
+        this.folders.retain(|id, _| id == "header-probe" || id == "web");
+        this.model = crate::model::Model::default();
+        let web = crate::layout::Node::block("p-web", crate::layout::Content::Mod { name: "web".into(), props: json!({}) });
+        let mut tab = super::Tab::new("tab", "", "p-term", "probe-t");
+        tab.root = crate::layout::Node::container("tab", super::Axis::Row, vec![web, crate::model::pane("p-term", "probe-t")]);
+        this.model.add_space("space", "test", "/", tab);
+        this.sync(window, cx);
+    });
+    cx.simulate_resize(size(px(800.), px(600.)));
+    // Let the mod copies load, then draw until the frame is painted.
+    for _ in 0..3 {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    cx.run_until_parked();
+
+    // No header copy is created for the web pane; the terminal pane keeps its own.
+    view.update(cx, |this, _| {
+        assert!(this.copies.contains_key("p-term#frame"), "the terminal pane keeps its header copy");
+        assert!(!this.copies.contains_key("p-web#frame"), "a web pane gets no header copy");
+    });
+
+    // Painted output: the green header row exists only over the terminal pane, 32px
+    // tall at its top; the red web content fills its whole pane from the very top —
+    // no empty band between the tab area and the web panel's own toolbar.
+    let (scale, web, term, quads) = cx.update(|window, cx| {
+        (
+            window.scale_factor(),
+            view.read(cx).bounds.borrow().get("p-web").copied(),
+            view.read(cx).bounds.borrow().get("p-term").copied(),
+            window.painted_quads(),
+        )
+    });
+    let (web, term) = (web.expect("web pane bounds"), term.expect("terminal pane bounds"));
+    let green: Background = gpui::rgb(0x00ff00).into();
+    let red: Background = gpui::rgb(0xff0000).into();
+    let greens: Vec<_> = quads.iter().filter(|q| q.background == green).collect();
+    assert!(!greens.is_empty(), "the terminal pane's header row is painted: {quads:?}");
+    for q in &greens {
+        let x = q.bounds.center().x.as_f32();
+        let (left, right) = (f32::from(term.origin.x) * scale, f32::from(term.origin.x + term.size.width) * scale);
+        assert!(x >= left && x <= right, "no header row may be painted over the web pane: {q:?}");
+        assert_eq!(q.bounds.size.height.as_f32(), 32. * scale, "the terminal header keeps its 32px height: {q:?}");
+    }
+    let reds: Vec<_> = quads.iter().filter(|q| q.background == red).collect();
+    assert!(!reds.is_empty(), "the web content is painted: {quads:?}");
+    for q in &reds {
+        assert_eq!(q.bounds.origin.y.as_f32(), f32::from(web.origin.y) * scale, "no empty band above the web content: {q:?}");
+        assert_eq!(q.bounds.size.height.as_f32(), f32::from(web.size.height) * scale, "the web content takes the whole pane height: {q:?}");
+    }
+}

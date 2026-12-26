@@ -200,8 +200,9 @@ work: the command palette (the chord `keys.json` binds `app.palette` to —
 hatch (`ctrl-alt-shift-escape`). Every finished navigation — `web.navigate`,
 in-page link clicks, redirects — writes the address back into the pane's mod
 props (`panes()` exposes it as `url`), so a pane restored on restart reopens on
-its last address and the tab bar labels the tab with the page's current domain;
-closing the pane, tab or space drops its web engine.
+its last address and the tab bar labels the tab with the page's current domain.
+A web pane mounts no pane header row: its own toolbar is the first row under
+the tab bar. Closing the pane, tab or space drops its web engine.
 
 ## Customize layouts, keys, or mods
 

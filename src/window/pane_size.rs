@@ -148,7 +148,9 @@ fn pane_size(n: &Node, size: Size<Pixels>, target: &str, frame: Option<TabFrame<
     let mut size = inset(bounds.size, 2.0 * x * zoom, 2.0 * y * zoom);
     if let Some(frame) = frame.filter(|_| n.is_pane()) {
         let border = frame.border(focused.contains(&n.id)).map_or(0.0, |line| line.width) * zoom;
-        let header = frame.style.header.as_ref().filter(|h| !h.hover()).map_or(0.0, header_height) * zoom;
+        // A web pane mounts no header row (node_is_web_pane), so no header height is
+        // subtracted from its content size either; every other pane keeps its header.
+        let header = frame.style.header.as_ref().filter(|h| !h.hover() && !node_is_web_pane(n)).map_or(0.0, header_height) * zoom;
         size = inset(size, 2.0 * border, 2.0 * border + header);
     }
     Some(size)
@@ -189,6 +191,30 @@ mod tests {
         let frame = TabFrame::new(&style, 1, tab.shown()).unwrap();
         assert_eq!(frame.border(true).unwrap().color, "accent");
         assert_eq!(inner(frame), gpui::size(px(94.), px(64.)));
+    }
+
+    #[test]
+    fn a_web_pane_size_ignores_the_frame_header() {
+        let style: PaneFrame = serde_json::from_value(json!({
+            "lone": true,
+            "header": { "height": 10, "content": { "mod": "pane" } }
+        })).unwrap();
+        let size = gpui::size(px(100.), px(80.));
+        let focused = HashSet::from(["a".into()]);
+        // The same frame over a terminal pane subtracts the header…
+        let terminal = Tab::new("tab", "", "a", "t1");
+        let frame = TabFrame::new(&style, 1, terminal.shown()).unwrap();
+        assert_eq!(pane_size(&terminal.root, size, "a", Some(frame), &focused, 1.), Some(gpui::size(px(100.), px(70.))));
+        // …but a web mod pane mounts no header row, so nothing is subtracted…
+        let mut web = Tab::new("tab", "", "a", "t1");
+        web.root = Node::block("a", Content::Mod { name: "web".into(), props: serde_json::Value::Null });
+        let frame = TabFrame::new(&style, 1, web.shown()).unwrap();
+        assert_eq!(pane_size(&web.root, size, "a", Some(frame), &focused, 1.), Some(size));
+        // …and another mod pane keeps its header subtracted.
+        let mut other = Tab::new("tab", "", "a", "t1");
+        other.root = Node::block("a", Content::Mod { name: "editor".into(), props: serde_json::Value::Null });
+        let frame = TabFrame::new(&style, 1, other.shown()).unwrap();
+        assert_eq!(pane_size(&other.root, size, "a", Some(frame), &focused, 1.), Some(gpui::size(px(100.), px(70.))));
     }
 
     #[test]

@@ -1595,6 +1595,7 @@ impl AppWindow {
             for n in c.shown().visible_blocks() {
                 if let Some((name, props)) = &header
                     && n.is_pane()
+                    && !node_is_web_pane(n)
                 {
                     mods.push(pane_header_mod(n, name, props));
                 }
@@ -1659,6 +1660,7 @@ impl AppWindow {
                 }
                 if let Some((name, props)) = &header
                     && n.is_pane()
+                    && !node_is_web_pane(n)
                 {
                     let (slot, i) = pane_header_mod(n, name, props);
                     out.insert(slot, i);
@@ -5618,7 +5620,10 @@ impl AppWindow {
         if let Some(v) = veil {
             body = body.child(veil_layer(v));
         }
-        let Some(h) = &f.header else { return finish(el.child(body)) };
+        // A web pane mounts no header row (node_is_web_pane): its own toolbar is the
+        // first row under the tab bar, and the fixed header height would leave an
+        // empty band. Terminal and other mod panes keep their header exactly as today.
+        let Some(h) = f.header.as_ref().filter(|_| !node_is_web_pane(n)) else { return finish(el.child(body)) };
         let mut head = div().flex_none().h(settings::z(pane_size::header_height(h))).w_full().flex();
         if h.program_background && f.radius.unwrap_or(0.) == 0. && n.radius.unwrap_or(0.) == 0.
             && let Some(term) = self.pane_term(&n.id)
@@ -5747,7 +5752,13 @@ impl AppWindow {
                 }
             }
         };
-        let row = frame.and_then(|f| f.style.header.as_ref()).filter(|h| !h.bottom() && !h.hover()).map(pane_size::header_height);
+        // The grip sits in the header row when there is one; a web pane has no
+        // header row, so its grip (and hover strip) stays at the top strip.
+        let row = if node_is_web_pane(n) {
+            None
+        } else {
+            frame.and_then(|f| f.style.header.as_ref()).filter(|h| !h.bottom() && !h.hover()).map(pane_size::header_height)
+        };
         let el = el.children(self.render_floats(n, cx)).children(self.pane_grip(&n.id, row, cx));
         match own_cover {
             Some(cover) => cover.wrap(el),
@@ -6692,6 +6703,16 @@ fn float_mod(id: &str, name: &str, props: &Value) -> (String, Instance) {
     let mut props = if props.is_object() { props.clone() } else { json!({}) };
     props["float"] = json!(id);
     (floats::slot(id), Instance { name: name.to_owned(), props })
+}
+
+/// Whether the node is a pane showing the shipped web mod. Such a pane mounts
+/// no frame header row at all — the web mod's own toolbar (back/forward/
+/// reload/URL/Go) is the first row under the tab bar — so the frame's fixed
+/// header height must not leave an empty band, and no header copy is created
+/// or sized for it. Every other pane keeps its header exactly as the layout
+/// says, in every layout (the gate is here, not in any layout file).
+fn node_is_web_pane(n: &Node) -> bool {
+    n.is_pane() && matches!(n.content(), Some(Content::Mod { name, .. }) if name == "web")
 }
 
 /// A pane header's slot and copy, told which pane it sits on (a mod pane has no terminal).

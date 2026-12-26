@@ -139,7 +139,8 @@ the highlighted line shows where it will land.
   agent in it needing the user, brings it back.
 - A **pane** is a terminal on screen, or a **mod** beside them (a markdown
   viewer, a board, a git panel): `pane.split {direction, mod, props}`. A
-  mod pane splits, zooms, closes and gets a header like any pane, keeps
+  mod pane splits, zooms, closes and gets a header like any pane (a web pane
+  excepted: it mounts no header row, its own toolbar first), keeps
   the keyboard when clicked, and is saved with its tab; its `props` tell
   it what to show (a file, a folder). Closing a terminal pane ends its
   terminal, and a program exiting closes its pane, even if Herdr was closed.
@@ -860,8 +861,8 @@ The main ones:
   navigation — `web.navigate`, in-page link clicks, redirects — writes the
   address back into the pane's props (panes() carries it as `url`), so the tab
   bar labels the tab with the page's current domain and a restored pane
-  reopens on its last address; a web pane's header shows no name label (its
-  own toolbar carries the address).
+  reopens on its last address; a web pane mounts no pane header row at all —
+  its own toolbar is the first row under the tab bar.
 - Terminals: `terminal.open {argv?, folder?, place?, name?}` (`folder` sets the
   starting directory for tabs and right/down splits, with or without `argv`),
   `terminal.kill {terminal}` (ends the sub-agent tree, stopping at children with a
