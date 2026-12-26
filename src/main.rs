@@ -39,6 +39,10 @@ mod terminal;
 mod update;
 mod update_notes;
 mod vt;
+// Step 1 of the web panel design (herdr-notes/design-web-panel.md): the web
+// engine foundation; steps 2-5 wire it into panes, commands and mods.
+#[allow(dead_code)]
+mod web;
 mod win32_keys;
 mod window;
 mod wsl;

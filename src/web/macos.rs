@@ -1,0 +1,758 @@
+//! The macOS [`WebEngine`]: a `WKWebView` created with raw objc2 `msg_send`,
+//! closely following `vendor/gpui-pre/examples/native_view.rs`, behind a
+//! persistent dedicated `WKWebsiteDataStore` (isolated from Safari, shared by
+//! the app's web panes, surviving app restarts — design doc §2 and §5.6).
+//!
+//! Everything here runs on the main thread. All [`WebEngine`] operations are
+//! implemented; what steps 2-6 add is wiring, not engine operations.
+//!
+//! Asynchronous WebKit APIs (JS evaluation, snapshots, cookie writes) take
+//! completion blocks. Step 1 keeps the dependency set unchanged (raw objc2
+//! only, like the example), so each async operation uses a one-shot global
+//! block from the [`completion_channel!`] shim below instead of `block2`.
+//! The shim's consequence — one in-flight call per channel, across all
+//! engines — is documented there and fine for the app's occasional commands.
+
+use super::{Cookie, SameSite, WebEngine, WebViewState, normalize_url};
+use anyhow::{anyhow, bail, Result};
+use gpui::{App, NativeView, Window};
+use objc2::{
+    class,
+    encode::{Encode, Encoding},
+    msg_send, sel,
+    rc::{Allocated, Retained},
+    runtime::{AnyObject, Bool},
+};
+use std::{
+    ffi::{CStr, CString, c_char, c_void},
+    ptr::{self, NonNull},
+};
+
+#[link(name = "WebKit", kind = "framework")]
+unsafe extern "C" {}
+
+/// The CGRect that `initWithFrame:configuration:` takes by value, defined
+/// locally instead of enabling objc2-foundation's `NSGeometry` feature:
+/// Cargo.toml then stays untouched, so the third-party notices fingerprint
+/// (tests/notices.rs) does not change. The layout is CoreGraphics' CGRect —
+/// four f64s — and the struct encodings name it as the system does.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameRect {
+    origin: FramePoint,
+    size: FrameSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct FramePoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameSize {
+    width: f64,
+    height: f64,
+}
+
+// SAFETY: each repr(C) layout and encoding below matches the CoreGraphics
+// struct it names (CGPoint/CGSize: two f64s; CGRect: point + size), which is
+// what msg_send passes by value.
+unsafe impl Encode for FramePoint {
+    const ENCODING: Encoding = Encoding::Struct("CGPoint", &[Encoding::Double, Encoding::Double]);
+}
+
+unsafe impl Encode for FrameSize {
+    const ENCODING: Encoding = Encoding::Struct("CGSize", &[Encoding::Double, Encoding::Double]);
+}
+
+unsafe impl Encode for FrameRect {
+    const ENCODING: Encoding = Encoding::Struct("CGRect", &[FramePoint::ENCODING, FrameSize::ENCODING]);
+}
+
+/// The dedicated persistent data store identifier shared by all web panes.
+/// `dataStoreForIdentifier:` takes an NSUUID, so this is a UUID string; any
+/// fixed UUID works — it names this app's own store, not a Safari one.
+pub const DATA_STORE_IDENTIFIER: &str = "48A9E4B0-6C2D-4F1E-9A7B-3D5C8E2F1A04";
+
+// MARK: One-shot completion blocks
+//
+// WebKit completion handlers are blocks. A block literal is a small struct
+// whose isa is a block class; a *global* block (BLOCK_IS_GLOBAL) is never
+// copied or released by the runtime, so one leaked literal per channel stays
+// valid for the process lifetime and can be handed to WebKit any number of
+// times. The ABI below is the stable one from the block runtime's Block.h.
+
+/// `BLOCK_IS_GLOBAL` from Block.h: the block is never copied or released.
+const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+
+#[repr(C)]
+struct BlockLiteral {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: *const c_void,
+    descriptor: *const BlockDescriptor,
+}
+
+#[repr(C)]
+struct BlockDescriptor {
+    reserved: usize,
+    size: usize,
+}
+
+#[repr(C)]
+struct BlockPair {
+    literal: BlockLiteral,
+    descriptor: BlockDescriptor,
+}
+
+unsafe extern "C" {
+    /// The block runtime's global block class; only its address is used, as
+    /// a global block literal's isa.
+    static _NSConcreteGlobalBlock: [usize; 32];
+}
+
+/// Leaks one global block literal (with its descriptor) and returns it as an
+/// object pointer, ready to pass as a completion handler. Called once per
+/// channel; global blocks ignore release, so the leak is one small pair per
+/// channel for the whole process.
+fn global_block(invoke: *const c_void) -> *mut AnyObject {
+    let pair = Box::new(BlockPair {
+        literal: BlockLiteral {
+            // SAFETY: the address of the block runtime's global block class,
+            // which is what a global block literal's isa points at.
+            isa: unsafe { &_NSConcreteGlobalBlock as *const _ as *const c_void },
+            flags: BLOCK_IS_GLOBAL,
+            reserved: 0,
+            invoke,
+            descriptor: ptr::null(),
+        },
+        descriptor: BlockDescriptor {
+            reserved: 0,
+            size: size_of::<BlockLiteral>(),
+        },
+    });
+    let raw = Box::into_raw(pair);
+    // SAFETY: `raw` is leaked for the process lifetime, so the descriptor
+    // pointer into the same allocation never dangles.
+    unsafe {
+        (*raw).literal.descriptor = ptr::addr_of!((*raw).descriptor);
+        ptr::addr_of_mut!((*raw).literal).cast::<AnyObject>()
+    }
+}
+
+/// Declares a one-shot completion channel: a static global block plus the
+/// slot its invoke function routes the result to.
+///
+/// Only one call per channel may be in flight at a time, across all engines:
+/// a second call errors instead of queueing. That is fine for the app's
+/// occasional `web.eval` / `web.screenshot` / cookie-import commands; if a
+/// later step needs concurrency, per-call captured blocks (the `block2`
+/// crate, already in the lock file transitively) replace this shim.
+macro_rules! completion_channel {
+    ($channel:ident, $result:ty, ($($arg:ident : $arg_ty:ty),* $(,)?), $convert:ident) => {
+        mod $channel {
+            use super::{BlockLiteral, global_block};
+            use anyhow::{Result, anyhow};
+            use objc2::{rc::autoreleasepool, runtime::AnyObject};
+            use std::{
+                ffi::c_void,
+                sync::{
+                    Mutex, OnceLock,
+                    atomic::{AtomicBool, Ordering},
+                },
+            };
+
+            static BUSY: AtomicBool = AtomicBool::new(false);
+            static SLOT: Mutex<Option<async_channel::Sender<Result<$result>>>> = Mutex::new(None);
+            /// The leaked block literal's address, as a usize so the static
+            /// stays `Sync` (raw pointers are not).
+            static BLOCK: OnceLock<usize> = OnceLock::new();
+
+            /// Reserves the channel for one in-flight call.
+            pub fn begin(sender: async_channel::Sender<Result<$result>>) -> Result<()> {
+                if BUSY.swap(true, Ordering::SeqCst) {
+                    return Err(anyhow!("a {} call is already in flight", stringify!($channel)));
+                }
+                *SLOT.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(sender);
+                Ok(())
+            }
+
+            /// The completion handler to hand to WebKit for the next call.
+            pub fn block() -> *mut AnyObject {
+                let address = BLOCK.get_or_init(|| global_block(invoke as *const c_void) as usize);
+                *address as *mut AnyObject
+            }
+
+            extern "C" fn invoke(_block: *mut BlockLiteral, $($arg: $arg_ty),*) {
+                let sender = SLOT.lock().unwrap_or_else(|poison| poison.into_inner()).take();
+                BUSY.store(false, Ordering::SeqCst);
+                let Some(sender) = sender else {
+                    return;
+                };
+                let convert: unsafe fn($($arg_ty),*) -> Result<$result> = super::$convert;
+                // SAFETY: WebKit calls completion handlers on the main thread
+                // with live objects; the pool bounds the autoreleased
+                // temporaries the conversion creates.
+                let outcome = autoreleasepool(|_| unsafe { convert($($arg),*) });
+                sender.try_send(outcome).ok();
+            }
+        }
+    };
+}
+
+/// The eval channel's conversion: the error's localized description, or the
+/// result's `description` (`"undefined"` when the page produced no value).
+///
+/// # Safety
+/// `result` and `error` are the live objects WebKit passed to the completion
+/// handler, on the main thread.
+unsafe fn convert_eval_result(result: *mut AnyObject, error: *mut AnyObject) -> Result<String> {
+    if !error.is_null() {
+        // SAFETY: `error` is a live NSError; localizedDescription is an
+        // NSString that string_value copies immediately.
+        let description = unsafe { string_value(msg_send![error, localizedDescription]) };
+        bail!("JavaScript evaluation failed: {description}");
+    }
+    if result.is_null() {
+        return Ok("undefined".to_owned());
+    }
+    // SAFETY: `result` is a live NSObject from the page (NSString, NSNumber,
+    // …); `description` is copied immediately.
+    Ok(unsafe { string_value(msg_send![result, description]) })
+}
+
+/// The snapshot channel's conversion: encodes the `NSImage` as PNG bytes.
+///
+/// # Safety
+/// `image` and `error` are the live objects WebKit passed to the completion
+/// handler, on the main thread.
+unsafe fn convert_snapshot(image: *mut AnyObject, error: *mut AnyObject) -> Result<Vec<u8>> {
+    if !error.is_null() {
+        // SAFETY: as in convert_eval_result.
+        let description = unsafe { string_value(msg_send![error, localizedDescription]) };
+        bail!("snapshot failed: {description}");
+    }
+    if image.is_null() {
+        bail!("snapshot returned no image");
+    }
+    // SAFETY: `image` is a live NSImage; each step null-checks the nil-able
+    // return before using it, inside the caller's autorelease pool.
+    unsafe {
+        let tiff: *mut AnyObject = msg_send![image, TIFFRepresentation];
+        if tiff.is_null() {
+            bail!("the snapshot image has no TIFF representation");
+        }
+        let rep: *mut AnyObject = msg_send![class!(NSBitmapImageRep), imageRepWithData: tiff];
+        if rep.is_null() {
+            bail!("the snapshot TIFF data could not be read");
+        }
+        // NSBitmapImageFileTypePNG.
+        const PNG: usize = 4;
+        let png: *mut AnyObject =
+            msg_send![rep, representationUsingType: PNG, properties: ptr::null::<AnyObject>()];
+        if png.is_null() {
+            bail!("the snapshot could not be encoded as PNG");
+        }
+        let length: usize = msg_send![png, length];
+        let bytes: *const c_void = msg_send![png, bytes];
+        if bytes.is_null() || length == 0 {
+            bail!("the snapshot PNG is empty");
+        }
+        Ok(std::slice::from_raw_parts(bytes.cast::<u8>(), length).to_vec())
+    }
+}
+
+/// The cookie channel's conversion: `setCookie:` completions carry no value,
+/// so a reached completion is simply success.
+///
+/// # Safety
+/// Called on the main thread by the block shim.
+unsafe fn convert_cookie_set() -> Result<()> {
+    Ok(())
+}
+
+completion_channel!(eval, String, (result: *mut AnyObject, error: *mut AnyObject), convert_eval_result);
+completion_channel!(snapshot, Vec<u8>, (image: *mut AnyObject, error: *mut AnyObject), convert_snapshot);
+completion_channel!(cookie_set, (), (), convert_cookie_set);
+
+// MARK: Foundation helpers
+
+/// Foundation's exported cookie property keys and same-site policy values,
+/// read as the actual constants so their string values never have to be
+/// guessed. Foundation exports no `HttpOnly` key and no `SameSite=None`
+/// value; those two use the documented literals in [`ns_http_cookie`].
+mod cookie_keys {
+    use objc2::runtime::AnyObject;
+
+    /// An exported `NSString * const`; the wrapper only makes the extern
+    /// static `Sync`.
+    #[repr(transparent)]
+    pub struct Key(pub *mut AnyObject);
+
+    // SAFETY: the pointer is never written through and only read on the main
+    // thread; Foundation keeps these strings alive for the process lifetime.
+    unsafe impl Sync for Key {}
+
+    unsafe extern "C" {
+        pub static NSHTTPCookieName: Key;
+        pub static NSHTTPCookieValue: Key;
+        pub static NSHTTPCookieDomain: Key;
+        pub static NSHTTPCookiePath: Key;
+        pub static NSHTTPCookieSecure: Key;
+        pub static NSHTTPCookieExpires: Key;
+        pub static NSHTTPCookieSameSitePolicy: Key;
+        pub static NSHTTPCookieSameSiteLax: Key;
+        pub static NSHTTPCookieSameSiteStrict: Key;
+    }
+}
+
+/// Creates an NSString from a Rust string.
+///
+/// # Errors
+/// Fails when the string contains a nul byte, which `UTF8String` cannot
+/// represent.
+fn ns_string(text: &str) -> Result<Retained<AnyObject>> {
+    let text = CString::new(text).map_err(|_| anyhow!("string contains a nul byte"))?;
+    // SAFETY: `text` is nul-terminated UTF-8 and NSString copies the bytes;
+    // the Option return guards the nil case anyway.
+    let string: Option<Retained<AnyObject>> =
+        unsafe { msg_send![class!(NSString), stringWithUTF8String: text.as_ptr()] };
+    string.ok_or_else(|| anyhow!("NSString could not be created"))
+}
+
+/// Copies an NSString into a Rust string; nil maps to "".
+///
+/// # Safety
+/// `obj` must be nil or a live NSString, on the main thread; the copy happens
+/// immediately, within the caller's autorelease pool.
+unsafe fn string_value(obj: *mut AnyObject) -> String {
+    if obj.is_null() {
+        return String::new();
+    }
+    // SAFETY: upheld by the caller; UTF8String stays valid while `obj` is
+    // alive, and the caller copies right away.
+    unsafe {
+        let text: *const c_char = msg_send![obj, UTF8String];
+        if text.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(text).to_string_lossy().into_owned()
+        }
+    }
+}
+
+/// Borrows an exported Foundation string constant.
+///
+/// # Safety
+/// The constant must be a live NSString — true for every Foundation export —
+/// on the main thread.
+unsafe fn constant(key: &cookie_keys::Key) -> &AnyObject {
+    // SAFETY: upheld by the caller; these exports are never null.
+    unsafe { &*key.0 }
+}
+
+/// Sets one entry of a cookie property dictionary.
+///
+/// # Safety
+/// `properties` must be an NSMutableDictionary, `key` and `value` live
+/// objects, on the main thread.
+unsafe fn set_property(properties: &AnyObject, key: &AnyObject, value: &AnyObject) {
+    // SAFETY: upheld by the caller; setObject:forKey: retains both.
+    unsafe {
+        let _: () = msg_send![properties, setObject: value, forKey: key];
+    }
+}
+
+/// The value for the NSHTTPCookieSecure key: the key marks a cookie secure
+/// when present with ANY value, so it is only set for secure cookies.
+fn secure_property(cookie: &Cookie) -> Option<&'static str> {
+    cookie.secure.then_some("TRUE")
+}
+
+/// The value for the "HttpOnly" key, with the same present-means-true rule.
+/// Foundation exports no HttpOnly property key; "HttpOnly" is the key
+/// `cookieWithProperties:` honors in practice — step 4 verifies the flag
+/// through `getAllCookies` and drops it if the system ignores it.
+fn http_only_property(cookie: &Cookie) -> Option<&'static str> {
+    cookie.http_only.then_some("TRUE")
+}
+
+/// Whether `s` is a canonical UUID string (8-4-4-4-12 hex digits), as
+/// `-[NSUUID initWithUUIDString:]` and `dataStoreForIdentifier:` require.
+fn is_uuid_string(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut index = 0;
+    for (group, len) in [8usize, 4, 4, 4, 12].iter().enumerate() {
+        if group > 0 {
+            if bytes.get(index) != Some(&b'-') {
+                return false;
+            }
+            index += 1;
+        }
+        for _ in 0..*len {
+            match bytes.get(index) {
+                Some(byte) if byte.is_ascii_hexdigit() => index += 1,
+                _ => return false,
+            }
+        }
+    }
+    index == bytes.len()
+}
+
+/// Builds an NSHTTPCookie with `cookieWithProperties:`. The domain keeps its
+/// leading dot (domain cookie vs host-only), the expiry becomes an NSDate,
+/// and session cookies omit it.
+///
+/// # Errors
+/// Fails when a string contains a nul byte or Foundation rejects the
+/// properties (it returns nil then).
+fn ns_http_cookie(cookie: &Cookie) -> Result<Retained<AnyObject>> {
+    // SAFETY: runs on the main thread; every key is a Foundation export or a
+    // documented literal, every value a live object, and nil-able returns are
+    // handled through Option.
+    unsafe {
+        let properties: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), dictionary];
+        let name = ns_string(&cookie.name)?;
+        let value = ns_string(&cookie.value)?;
+        let domain = ns_string(&cookie.domain)?;
+        let path = ns_string(&cookie.path)?;
+        set_property(&properties, constant(&cookie_keys::NSHTTPCookieName), &*name);
+        set_property(&properties, constant(&cookie_keys::NSHTTPCookieValue), &*value);
+        set_property(&properties, constant(&cookie_keys::NSHTTPCookieDomain), &*domain);
+        set_property(&properties, constant(&cookie_keys::NSHTTPCookiePath), &*path);
+        if let Some(flag) = secure_property(cookie) {
+            let flag = ns_string(flag)?;
+            set_property(&properties, constant(&cookie_keys::NSHTTPCookieSecure), &*flag);
+        }
+        if let Some(flag) = http_only_property(cookie) {
+            // No exported key exists; see http_only_property.
+            let key = ns_string("HttpOnly")?;
+            let flag = ns_string(flag)?;
+            set_property(&properties, &key, &*flag);
+        }
+        if let Some(expires) = cookie.expires {
+            let date: Retained<AnyObject> = msg_send![class!(NSDate), dateWithTimeIntervalSince1970: expires];
+            set_property(&properties, constant(&cookie_keys::NSHTTPCookieExpires), &date);
+        }
+        match cookie.same_site {
+            SameSite::Unspecified => {}
+            SameSite::Lax => set_property(
+                &properties,
+                constant(&cookie_keys::NSHTTPCookieSameSitePolicy),
+                constant(&cookie_keys::NSHTTPCookieSameSiteLax),
+            ),
+            SameSite::Strict => set_property(
+                &properties,
+                constant(&cookie_keys::NSHTTPCookieSameSitePolicy),
+                constant(&cookie_keys::NSHTTPCookieSameSiteStrict),
+            ),
+            SameSite::None => {
+                // Foundation exports no constant for this value; "None" is
+                // the policy string (step 4 verifies through getAllCookies).
+                let value = ns_string("None")?;
+                set_property(&properties, constant(&cookie_keys::NSHTTPCookieSameSitePolicy), &value);
+            }
+        }
+        let built: Option<Retained<AnyObject>> = msg_send![class!(NSHTTPCookie), cookieWithProperties: &*properties];
+        built.ok_or_else(|| anyhow!("NSHTTPCookie rejected the properties for cookie {:?}", cookie.name))
+    }
+}
+
+// MARK: The engine
+
+/// The macOS web engine: a `WKWebView` built with raw objc2 `msg_send`,
+/// following `vendor/gpui-pre/examples/native_view.rs`, with a persistent
+/// dedicated `WKWebsiteDataStore`.
+///
+/// Create on the main thread with [`new`](Self::new), attach once through
+/// [`WebEngine::attach`], render the returned [`NativeView`], and drop the
+/// engine to destroy it (the view detaches when the last handle clone drops).
+pub struct WebEngineMacos {
+    web_view: Retained<AnyObject>,
+    data_store: Retained<AnyObject>,
+    data_store_identifier: String,
+    native_view: Option<NativeView>,
+    last_url: Option<String>,
+}
+
+impl WebEngineMacos {
+    /// Creates a web view whose configuration uses the persistent
+    /// `WKWebsiteDataStore` for `data_store_identifier` (a UUID string): the
+    /// store is isolated from Safari and other apps, shared by all of this
+    /// app's web panes, and survives app restarts. The view starts
+    /// unparented; [`WebEngine::attach`] hands it to GPUI.
+    ///
+    /// On macOS < 14, where `dataStoreForIdentifier:` does not exist, the
+    /// app-scoped default store is used instead (still persistent and
+    /// isolated from Safari) and a warning is logged.
+    ///
+    /// Must run on the main thread, inside the running app.
+    pub fn new(data_store_identifier: &str) -> Result<Self> {
+        if !is_uuid_string(data_store_identifier) {
+            bail!("the data store identifier must be a UUID string, got {data_store_identifier:?}");
+        }
+        // SAFETY: every call below happens on the main thread (engines are
+        // created from UI code), the classes come from the linked WebKit and
+        // Foundation frameworks, and objc2's msg_send retain semantics keep
+        // every returned object alive.
+        unsafe {
+            let configuration: Retained<AnyObject> = {
+                let allocated: Allocated<AnyObject> = msg_send![class!(WKWebViewConfiguration), alloc];
+                msg_send![allocated, init]
+            };
+            let store_class = class!(WKWebsiteDataStore);
+            let dedicated: Bool = msg_send![store_class, respondsToSelector: sel!(dataStoreForIdentifier:)];
+            let data_store: Retained<AnyObject> = if bool::from(dedicated) {
+                let identifier = ns_string(data_store_identifier)?;
+                let uuid: Option<Retained<AnyObject>> = {
+                    let allocated: Allocated<AnyObject> = msg_send![class!(NSUUID), alloc];
+                    msg_send![allocated, initWithUUIDString: &*identifier]
+                };
+                let uuid = uuid.ok_or_else(|| anyhow!("NSUUID rejected {data_store_identifier:?}"))?;
+                msg_send![store_class, dataStoreForIdentifier: &*uuid]
+            } else {
+                tracing::warn!(
+                    "WKWebsiteDataStore dataStoreForIdentifier: is unavailable (macOS < 14); using the default data store"
+                );
+                msg_send![store_class, defaultDataStore]
+            };
+            let _: () = msg_send![&*configuration, setWebsiteDataStore: &*data_store];
+            let web_view: Retained<AnyObject> = {
+                let allocated: Allocated<AnyObject> = msg_send![class!(WKWebView), alloc];
+                msg_send![allocated, initWithFrame: FrameRect::default(), configuration: &*configuration]
+            };
+            // A web view fills the area its page has not painted yet with the
+            // system's text background, which shows as a sliver while it
+            // grows (vendor/gpui-pre/examples/native_view.rs).
+            let draws_background: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithBool: Bool::NO];
+            let _: () = msg_send![
+                &*web_view,
+                setValue: &*draws_background,
+                forKey: &*ns_string("drawsBackground")?
+            ];
+            Ok(Self {
+                web_view,
+                data_store,
+                data_store_identifier: data_store_identifier.to_owned(),
+                native_view: None,
+                last_url: None,
+            })
+        }
+    }
+
+    /// The identifier of this engine's persistent data store.
+    pub fn data_store_identifier(&self) -> &str {
+        &self.data_store_identifier
+    }
+}
+
+impl WebEngine for WebEngineMacos {
+    fn attach(&mut self, window: &mut Window, cx: &mut App) -> Result<NativeView> {
+        if self.native_view.is_some() {
+            bail!("this web engine is already attached to a window");
+        }
+        // SAFETY: `web_view` is a live WKWebView (an NSView subclass) that has
+        // never been added to a view hierarchy, and this runs on the main
+        // thread from window code. GPUI retains and places it from here on.
+        let view = unsafe { NativeView::new(NonNull::from(&*self.web_view).cast(), window, cx) }?;
+        self.native_view = Some(view.clone());
+        Ok(view)
+    }
+
+    fn native_view(&self) -> Option<&NativeView> {
+        self.native_view.as_ref()
+    }
+
+    fn navigate(&mut self, url: &str) -> Result<()> {
+        let url = normalize_url(url).ok_or_else(|| anyhow!("cannot navigate to an empty URL"))?;
+        // SAFETY: main thread; live web view; nil-able returns are handled
+        // through Option.
+        let request: Retained<AnyObject> = unsafe {
+            let ns_url: Option<Retained<AnyObject>> = msg_send![class!(NSURL), URLWithString: &*ns_string(&url)?];
+            let ns_url = ns_url.ok_or_else(|| anyhow!("invalid URL: {url:?}"))?;
+            msg_send![class!(NSURLRequest), requestWithURL: &*ns_url]
+        };
+        // SAFETY: main thread; live web view. loadRequest: returns a
+        // WKNavigation token, null when the load was rejected.
+        let navigation: *mut AnyObject = unsafe { msg_send![&*self.web_view, loadRequest: &*request] };
+        if navigation.is_null() {
+            bail!("the web view rejected the navigation to {url:?}");
+        }
+        self.last_url = Some(url);
+        Ok(())
+    }
+
+    fn go_back(&mut self) -> Result<()> {
+        // SAFETY: main thread; live web view. goBack is a no-op when there is
+        // nowhere to go back to; the returned WKNavigation is unused.
+        unsafe {
+            let _: *mut AnyObject = msg_send![&*self.web_view, goBack];
+        }
+        Ok(())
+    }
+
+    fn go_forward(&mut self) -> Result<()> {
+        // SAFETY: as in go_back.
+        unsafe {
+            let _: *mut AnyObject = msg_send![&*self.web_view, goForward];
+        }
+        Ok(())
+    }
+
+    fn reload(&mut self) -> Result<()> {
+        // SAFETY: as in go_back; reload returns a WKNavigation, unused.
+        unsafe {
+            let _: *mut AnyObject = msg_send![&*self.web_view, reload];
+        }
+        Ok(())
+    }
+
+    fn state(&self) -> WebViewState {
+        // SAFETY: main thread; live web view; every nil-able getter goes
+        // through string_value's null check.
+        unsafe {
+            let ns_url: *mut AnyObject = msg_send![&*self.web_view, URL];
+            let url = if ns_url.is_null() {
+                String::new()
+            } else {
+                string_value(msg_send![ns_url, absoluteString])
+            };
+            let title = string_value(msg_send![&*self.web_view, title]);
+            let loading: Bool = msg_send![&*self.web_view, isLoading];
+            let can_go_back: Bool = msg_send![&*self.web_view, canGoBack];
+            let can_go_forward: Bool = msg_send![&*self.web_view, canGoForward];
+            WebViewState {
+                url,
+                title,
+                loading: loading.into(),
+                can_go_back: can_go_back.into(),
+                can_go_forward: can_go_forward.into(),
+            }
+        }
+    }
+
+    fn evaluate_js(&mut self, js: &str) -> Result<async_channel::Receiver<Result<String>>> {
+        // Build the string first, so a failure cannot leave the channel busy.
+        let js = ns_string(js)?;
+        let (sender, receiver) = async_channel::unbounded();
+        eval::begin(sender)?;
+        // SAFETY: main thread; live web view. The completion handler is the
+        // channel's static one-shot global block (see completion_channel!),
+        // which WebKit may copy and calls on the main thread.
+        unsafe {
+            let _: () = msg_send![
+                &*self.web_view,
+                evaluateJavaScript: &*js,
+                completionHandler: eval::block()
+            ];
+        }
+        Ok(receiver)
+    }
+
+    fn screenshot_png(&mut self) -> Result<async_channel::Receiver<Result<Vec<u8>>>> {
+        let (sender, receiver) = async_channel::unbounded();
+        snapshot::begin(sender)?;
+        // SAFETY: main thread; live web view. A null snapshot configuration
+        // takes the default; takeSnapshot's completion handler is not
+        // nullable, hence the channel's one-shot global block.
+        unsafe {
+            let _: () = msg_send![
+                &*self.web_view,
+                takeSnapshotWithConfiguration: ptr::null::<AnyObject>(),
+                completionHandler: snapshot::block()
+            ];
+        }
+        Ok(receiver)
+    }
+
+    fn set_cookies(&mut self, cookies: &[Cookie]) -> Result<async_channel::Receiver<Result<()>>> {
+        for cookie in cookies {
+            cookie.validate()?;
+        }
+        // Build every cookie first, so a rejected property set cannot leave
+        // the completion channel busy.
+        let built: Vec<Retained<AnyObject>> = cookies.iter().map(ns_http_cookie).collect::<Result<_>>()?;
+        let (sender, receiver) = async_channel::unbounded();
+        if built.is_empty() {
+            sender.try_send(Ok(())).ok();
+            return Ok(receiver);
+        }
+        cookie_set::begin(sender)?;
+        // SAFETY: main thread; the data store and its cookie store are live.
+        // All but the last setCookie: get a null completion handler (the
+        // parameter is nullable); the last one signals the channel, and
+        // WebKit's cookie store serializes its work, so the signal means
+        // every cookie of the batch landed.
+        unsafe {
+            let store: Retained<AnyObject> = msg_send![&*self.data_store, httpCookieStore];
+            let last = built.len() - 1;
+            for (index, cookie) in built.iter().enumerate() {
+                let handler = if index == last {
+                    cookie_set::block()
+                } else {
+                    ptr::null_mut()
+                };
+                let _: () = msg_send![&*store, setCookie: &**cookie, completionHandler: handler];
+            }
+        }
+        Ok(receiver)
+    }
+
+    fn last_url(&self) -> Option<&str> {
+        self.last_url.as_deref()
+    }
+
+    fn set_last_url(&mut self, url: Option<String>) {
+        self.last_url = url;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cookie() -> Cookie {
+        Cookie {
+            name: "session".to_owned(),
+            value: "abc".to_owned(),
+            domain: ".example.com".to_owned(),
+            path: "/".to_owned(),
+            expires: None,
+            secure: true,
+            http_only: true,
+            same_site: SameSite::Lax,
+        }
+    }
+
+    #[test]
+    fn data_store_identifier_is_a_uuid() {
+        assert!(is_uuid_string(DATA_STORE_IDENTIFIER));
+    }
+
+    #[test]
+    fn uuid_validation() {
+        assert!(is_uuid_string("48A9E4B0-6C2D-4F1E-9A7B-3D5C8E2F1A04"));
+        assert!(is_uuid_string("48a9e4b0-6c2d-4f1e-9a7b-3d5c8e2f1a04"));
+        assert!(!is_uuid_string("dev.herdr.app.web-panel"));
+        assert!(!is_uuid_string("48A9E4B06C2D4F1E9A7B3D5C8E2F1A04"));
+        assert!(!is_uuid_string("48A9E4B0-6C2D-4F1E-9A7B-3D5C8E2F1A0"));
+        assert!(!is_uuid_string("48A9E4B0-6C2D-4F1E-9A7B-3D5C8E2F1A04F"));
+        assert!(!is_uuid_string("G8A9E4B0-6C2D-4F1E-9A7B-3D5C8E2F1A04"));
+        assert!(!is_uuid_string(""));
+    }
+
+    #[test]
+    fn secure_and_http_only_are_present_means_true() {
+        let mut cookie = cookie();
+        assert_eq!(secure_property(&cookie), Some("TRUE"));
+        assert_eq!(http_only_property(&cookie), Some("TRUE"));
+        cookie.secure = false;
+        cookie.http_only = false;
+        assert_eq!(secure_property(&cookie), None);
+        assert_eq!(http_only_property(&cookie), None);
+    }
+}
