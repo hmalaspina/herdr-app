@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "Web",
+  "palette": [
+    { "title": "Open web page", "command": "web.open", "args": {}, "group": "Web", "words": "browser web view page url site" },
+    { "title": "Back", "command": "web.back", "args": {}, "group": "Web", "words": "browser history previous page" },
+    { "title": "Forward", "command": "web.forward", "args": {}, "group": "Web", "words": "browser history next page" },
+    { "title": "Reload page", "command": "web.reload", "args": {}, "group": "Web", "words": "browser refresh" },
+    { "title": "Screenshot web page", "command": "web.screenshot", "args": {}, "group": "Web", "words": "capture png image" }
+  ]
+}

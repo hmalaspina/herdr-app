@@ -159,6 +159,36 @@ older than 0.1.13, Herdr also ends hidden children when closing. `terminal.kill`
 always follows the sub-agent tree. Both walks stop at children with a pane or a
 `herdr.space` label. Core still applies parent-lifetime rules to every exit.
 
+## Web panes
+
+On macOS a pane can show a web page (the shipped `web` mod). Drive it with the
+`web.*` commands; each takes an optional `pane` (default: the focused pane)
+and fails when that pane shows no web view yet:
+
+```sh
+herdr-app do web.open --url example.com               # beside the focused pane (or reuse it if it's one)
+herdr-app do web.navigate --url localhost:3000 --pane p12
+herdr-app do web.back --pane p12                      # also web.forward, web.reload, web.external (default browser)
+herdr-app do web.eval --js 'document.title' --pane p12 # replies with the result string
+herdr-app do web.click --selector '#login' --pane p12  # fails when no element matches
+herdr-app do web.screenshot --pane p12                # PNG; replies with the absolute path
+herdr-app do web.state --pane p12                     # url, title, loading, can_go_back, can_go_forward
+herdr-app do web.cookies.import --browser chrome --domains '["example.com"]' --pane p12
+```
+
+Bare hosts get `https://`, local ones (`localhost`, `127.*`) `http://`.
+`web.cookies.import` copies session cookies from Chrome, Safari or Firefox
+(`profile`, `domains`, or `from` a copy of the browser folder when macOS
+blocks the real one) and nothing navigates there until it lands; the first
+Chrome import can ask for Keychain access. The person can click and type in
+the page; keys the page leaves reach Herdr, and the palette and
+`ctrl-alt-shift-escape` always do. In the pane: cmd-l shows the address bar
+(hidden over a page), cmd-r reload, cmd-[ / cmd-] back / forward, cmd-shift-o
+the page in the default browser; a `"mod:web"` section in `keys.json` rebinds
+them (`web.address` for the bar). Command click opens a link in a new pane,
+Command Shift click in the default browser; `web.json` (`{"links":
+{"cmd-click": "tab"}}`) changes that. A pane reopens on its last page.
+
 ## Customize layouts, keys, or mods
 
 First read `~/.config/herdr-app/AGENTS.md` (or `$HERDR_APP_HOME/AGENTS.md` if

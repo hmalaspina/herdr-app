@@ -33,10 +33,12 @@ from the same parts you have.
 You can: rearrange and restyle the whole window (layouts), rebind any key,
 write panels (mods) that list, filter and act on spaces, tabs, agents
 and terminals, open dialogs, popups and floating blocks, show a live
-terminal inside a block, run any app command, run programs (`exec`) and
-fetch URLs, keep state per mod or shared between mods, animate natively.
+terminal inside a block, embed a live web page (`webview()`, macOS), run
+any app command, run programs (`exec`) and fetch URLs, keep state per mod or
+shared between mods, animate natively.
 
-You can't: use HTML, CSS, a web view, Node APIs or `setTimeout`; draw
+You can't: write HTML or CSS (a page only comes in through `webview()`),
+use Node APIs or `setTimeout`; draw
 outside your block except through overlays; change how a terminal itself
 draws text; read or change other mods' code at run time.
 
@@ -60,7 +62,8 @@ commands. They're rewritten on every start to match this version.
   It does not lay out the mod or run deferred rows, nested renders, or later
   async states. Never call a mod done without a passing check; also try it
   in the app.
-- **Escape hatch:** `ctrl-alt-shift-escape` always works: it sets the shown
+- **Escape hatch:** `ctrl-alt-shift-escape` always works (a focused web page
+  can't take it either): it sets the shown
   layout and `keys.json` aside (`*.reset-<time>`) and goes back to the
   default `main` layout. Nothing can rebind it.
 
@@ -84,6 +87,7 @@ first frame or during GPU recovery it reports an error instead of a PNG.
 | `settings.json` | the person: zoom, sounds, fonts, layout options, worktree directory | live |
 | `mods/<name>/` | panels: small JavaScript programs | live (hot reload) |
 | `AGENTS.local.md` | the person's notes on their setup, for agents | never written by Herdr |
+| `web.json` | where web pane links open: `{"links": {"cmd-click": "pane"}}` (macOS) | live |
 | `programs.json` | how programs show (name, icon, tile), on top of the built-in table | live |
 | `icons/` | the shipped program icons | written by Herdr (put your own elsewhere) |
 | `frame/` | the app's own screens (welcome, ...) | rewritten by Herdr on every start: don't edit, it won't stick |
@@ -831,6 +835,30 @@ The main ones:
   children and keeps children started with `--outlive-parent` running.
   On cores older than 0.1.13, Herdr ends hidden children too, stopping at
   children with a pane or `herdr.space` label.
+- Web panes (macOS): `web.open {url?, pane?, direction?, new?}` opens the shipped
+  `web` mod beside the target pane ("right" or "down"), or navigates and
+  focuses it when it already is one (unless `new: true`); for a tab, `tab.new {mod: "web", props:
+  {url}}`. Then `web.navigate {url}`, `web.back`, `web.forward`,
+  `web.reload`, `web.external` (the page in the default browser), `web.eval {js}` (replies with the result as a string),
+  `web.click {selector}`, `web.screenshot {path?}` (replies with the PNG's
+  path), `web.state` (url, title, loading, can_go_back, can_go_forward) and
+  `web.cookies.import {browser, profile?, domains?, from?}` (browser
+  "chrome", "safari" or "firefox"; `from` reads a copy of the browser folder;
+  nothing navigates there until it lands). Each takes `pane?` (default: the
+  focused pane) and fails when that pane shows no web view yet. Bare hosts
+  get https://, local ones http://. In `panes()` a web pane carries `url`,
+  `web` {title, loading, back, forward}, its page title as `title` and a
+  globe `program` named after the site, so tab bars and headers label it.
+  Keys in a web pane: cmd-l the address bar (`web.address`, the mod's own),
+  cmd-r `web.reload`, cmd-[ / cmd-] `web.back` / `web.forward`, cmd-shift-o
+  `web.external`. A `"mod:web"` section in `keys.json` replaces them: a key
+  bound there, or one of these commands bound there to another key, drops
+  the mod's default. Link gestures open where `web.json`'s `links` says:
+  `cmd-click` (default `pane`), `cmd-shift-click` (`browser`),
+  `cmd-alt-click` (`pane-down`), `cmd-alt-shift-click`, `middle-click` and
+  `new-window` (a `target="_blank"` link or `window.open`; both `pane`).
+  Actions: `pane` (split right), `pane-down`, `tab`, `browser` (the default
+  browser), `here` (this pane) or `none`. Read on each click.
 - Terminals: `terminal.open {argv?, folder?, place?, name?}` (`folder` sets the
   starting directory for tabs and right/down splits, with or without `argv`),
   `terminal.kill {terminal}` (ends the sub-agent tree, stopping at children with a
@@ -1425,6 +1453,17 @@ indent and the spacing of the indent guides. Set `hard_tabs: true` to insert
 literal tabs. The text renderer chooses the displayed width of tab characters.
 Once a file's style is known, call `state.set_tab_size(4, false)`.
 A viewer opens beside the shell as a pane: `pane.split {direction, mod, props: { file }}`.
+`webview(key, url?)` embeds a native web view (WebKit, macOS only; elsewhere
+and in `herdr-app check` a placeholder) in the element's bounds. One engine
+per key, kept across renders; `url` only applies when it first attaches. Use
+the pane id as the key (a web pane's props carry it as `pane`). It is
+composited under the GPUI content, so overlays cover it, and rounded to the
+pane frame's inner radius (GPUI's rounded clip does not reach it). A focused page gets
+keys first; keys it leaves (most Cmd chords) reach your bindings, and the
+palette and escape hatch always win. The shipped `web` mod is the example:
+its bar hides over a page until cmd-l; it binds its keys under its own
+`key_context`, minus those the person's `keys.json` `"mod:web"` section rebinds,
+and it keeps each pane's last address in `shared("web.pages")`.
 The full surface is in `gpui-kit.d.ts` next to this file.
 
 ### The `herdr` module

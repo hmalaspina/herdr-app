@@ -1,6 +1,6 @@
 use crate::{Action, KeyBinding, KeyDownEvent, PlatformInput};
 use crate::{
-    AnyWindowHandle, App, Bounds, Element, ElementId, FocusHandle, FocusId, Focusable,
+    AnyWindowHandle, App, Bounds, Corners, Element, ElementId, FocusHandle, FocusId, Focusable,
     GlobalElementId, Hitbox, HitboxBehavior, HitboxId, Hsla, InspectorElementId,
     InteractiveElement, IntoElement, LayoutId, PaintNativeView, ParentElement, Pixels, Point,
     Style, Styled, Window, div,
@@ -73,6 +73,8 @@ pub(crate) struct NativeViewState {
     window: AnyWindowHandle,
     focus_handle: FocusHandle,
     background: Cell<Hsla>,
+    // HERDR: G14 rounded native views.
+    corner_radius: Cell<Pixels>,
     /// The hitbox of the occurrence that shows the view, which is the one
     /// painted first in a frame that paints the view more than once.
     shown_hitbox: Cell<Option<HitboxId>>,
@@ -110,6 +112,7 @@ impl NativeView {
             window: window.handle,
             focus_handle: cx.focus_handle(),
             background: Cell::new(Hsla::transparent_black()),
+            corner_radius: Cell::new(Pixels::ZERO),
             shown_hitbox: Cell::new(None),
             reserved_actions: RefCell::default(),
             _attachment: attachment,
@@ -137,6 +140,14 @@ impl NativeView {
         cx.defer(move |cx| {
             window.update(cx, |_, window, _| window.refresh()).ok();
         });
+    }
+
+    // HERDR: G14 rounded native views.
+    /// Keeps the scene painted outside corners of this radius, for a view the
+    /// caller rounds the same way on its platform (a layer's corner radius on
+    /// macOS). Applies from the next frame.
+    pub fn set_corner_radius(&self, radius: Pixels) {
+        self.0.corner_radius.set(radius);
     }
 
     /// Makes key bindings for `A` apply before the view sees the key.
@@ -260,6 +271,7 @@ impl Element for NativeViewElement {
             bounds,
             content_mask,
             background: self.0.0.background.get(),
+            corner_radii: Corners::all(self.0.0.corner_radius.get().scale(window.scale_factor())),
         });
     }
 }

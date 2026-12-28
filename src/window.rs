@@ -12,6 +12,7 @@ mod pane_drag;
 mod pane_size;
 mod projects;
 mod titlebar;
+mod web;
 
 use crate::layout::{Axis, Background as Paint, Content, Divider, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
 use crate::model::{self, Tab, Model};
@@ -571,6 +572,8 @@ pub struct AppWindow {
     notification_actions: VecDeque<(String, Value)>,
     /// What the last command made or why it didn't (for callers that wait for it).
     reply: Option<Value>,
+    /// Web panes: their pages, in-flight imports and parked replies.
+    web: web::WebState,
     /// The `where` label last written per terminal address.
     written_where: HashMap<String, String>,
     /// `herdr.seen` turns written but not yet back from the core.
@@ -708,6 +711,7 @@ impl AppWindow {
             notification_prefix: format!("herdr-app/{:x}/", SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos()),
             notification_actions: VecDeque::new(),
             reply: None,
+            web: web::WebState::default(),
             written_where: HashMap::new(),
             written_seen: HashMap::new(),
             looked: HashMap::new(),
@@ -857,6 +861,7 @@ impl AppWindow {
                 }
             }
         }));
+        w.web_listen(window, cx);
         w._tasks.push(cx.spawn_in(window, async move |this, cx| {
             // The terminals come from the core's events (a snapshot, then each
             // change), not from listing them all every tick; machines, which
@@ -1195,7 +1200,8 @@ impl AppWindow {
         if k_time.is_none() || k_time != self.watched.keys {
             match crate::keys::load(cx) {
                 Ok(bindings) => {
-                    crate::keys::install(bindings, cx);
+                    crate::keys::install(bindings.clone(), cx);
+                    crate::web::integrate::reserve_critical_keys(&bindings, cx);
                     let _ = std::fs::remove_file(file("keys.error"));
                 }
                 Err(e) => {
@@ -1813,6 +1819,7 @@ impl AppWindow {
     }
 
     fn sync_with_launch(&mut self, launch: Option<FreshLaunch<'_>>, window: &mut Window, cx: &mut Context<Self>) {
+        self.web_prune();
         self.enroll_link_handlers();
         if self.option_projection_dirty {
             let look = self.shown_chrome().look.clone();
@@ -2264,7 +2271,7 @@ impl AppWindow {
                     let zoomed = ctx.zoomed.as_deref() == Some(p.id.as_str());
                     // A mod pane: what it shows, no terminal.
                     if let Some(Content::Mod { name, .. }) = p.content() {
-                        panes.push(json!({ "pane": p.id, "terminal": null, "mod": name, "tab": ctx.id, "title": name, "name": p.title, "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id) }));
+                        panes.push(self.web_entry(p, json!({ "pane": p.id, "terminal": null, "mod": name, "tab": ctx.id, "title": name, "name": p.title, "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id) })));
                         continue;
                     }
                     let Some(addr) = p.terminal() else { continue };
@@ -3593,7 +3600,9 @@ impl AppWindow {
             Err(error) => return json!({"error": error}),
         }
         self.reply = None;
+        self.web.park(name, reply);
         self.dispatch(name, &args, person, window, cx);
+        self.web.unpark(reply);
         self.flush_documents(false, window, cx);
         self.reply.take().unwrap_or_else(|| json!({ "ok": true }))
     }
@@ -4219,6 +4228,7 @@ impl AppWindow {
                 }
                 return;
             }
+            name if name.starts_with("web.") => self.web_dispatch(name, a, window, cx),
             // ---- the app
             "app.welcome" => {
                 self.open_welcome(window, cx);
@@ -6221,6 +6231,7 @@ fn swap_by(args: &Value) -> Result<SwapBy<'_>, String> {
 fn needs_model_pane(name: &str, args: &Value) -> bool {
     match name {
         "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
+        name if name.starts_with("web.") => AppWindow::arg(args, "pane").is_none(),
         "pane.go" => true,
         "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
         _ => false,
@@ -6595,6 +6606,7 @@ impl Render for AppWindow {
                 }
                 this.run_action(a.id(), w, cx);
             }))
+            .map(|el| web::root(el, cx))
             .on_action(cx.listener(|this, a: &crate::keys::CommandBinding, w, cx| {
                 match a.command() {
                     Ok((name, args)) => {
@@ -10781,6 +10793,8 @@ export default class Probe extends View { render() { return div().child("probe")
             assert!(!super::needs_model_pane(name, &json!({})), "{name}");
         }
     }
+
+    include!("window/web_tests.rs");
 
     #[test]
     fn a_folder_is_asked_again_only_when_its_answer_could_have_changed() {

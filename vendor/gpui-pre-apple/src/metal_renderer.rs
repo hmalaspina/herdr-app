@@ -2,7 +2,7 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
+    AtlasTextureId, Bounds, ContentMask, Corners, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
     ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support", feature = "render-to-image"))]
@@ -906,10 +906,16 @@ impl MetalRenderer {
         }
 
         command_encoder.setRenderPipelineState(&self.native_views_pipeline_state);
-        // SAFETY: The SurfaceBounds instances match the shader layout and slot.
+        // SAFETY: The NativeViewBounds instances match the shader layout and slot.
         // Metal retains the buffer, and writer.finish publishes its writes.
         unsafe {
             command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.native_views.buffer),
+                instance_bindings.native_views.offset,
+                SurfaceInputIndex::Surfaces as usize,
+            );
+            // HERDR: A7 the fragment reads the corners.
+            command_encoder.setFragmentBuffer_offset_atIndex(
                 Some(&instance_bindings.native_views.buffer),
                 instance_bindings.native_views.offset,
                 SurfaceInputIndex::Surfaces as usize,
@@ -1442,9 +1448,10 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
             content_mask: surface.content_mask,
         }))?,
         native_views: writer.write_iter(scene.native_views.iter().map(|native_view| {
-            SurfaceBounds {
+            NativeViewBounds {
                 bounds: native_view.bounds,
                 content_mask: native_view.content_mask,
+                corner_radii: native_view.corner_radii,
             }
         }))?,
     })
@@ -1638,6 +1645,15 @@ enum PathTileInputIndex {
 pub struct SurfaceBounds {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+}
+
+// HERDR: A7 rounded native views: the erase skips the view's corners.
+#[derive(Clone, Debug, PartialEq)]
+#[repr(C)]
+pub struct NativeViewBounds {
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
 }
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]

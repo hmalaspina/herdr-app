@@ -224,7 +224,8 @@ export interface PaneScroll {
 export interface PaneInfo {
   pane: string;
   /** null for a mod pane (`pane.split {mod}`): then `mod` names it, and only
-   *  pane, mod, tab, title, name, focused and zoomed are set. */
+   *  pane, mod, tab, title, name, focused and zoomed are set (a web pane also
+   *  sets url, web and program). */
   terminal: string | null;
   mod?: string;
   tab: string;
@@ -232,6 +233,14 @@ export interface PaneInfo {
   title: string;
   /** The name someone gave it (`pane.rename`), or null. */
   name: string | null;
+  /** A web pane's address (live, and saved with the layout); null until it
+   *  has one. Unset for other panes. */
+  url?: string | null;
+  /** A web pane's page, live: its own title (null until it sets one), whether
+   *  it is loading, and whether it can go back or forward. A web pane's
+   *  `title` is the page title or its site, and its `program` is a globe
+   *  named after the site, so tab bars label it like a terminal. */
+  web?: { title: string | null; loading: boolean; back: boolean; forward: boolean };
   /** Its live folder, and the git branch there. */
   cwd: string | null;
   branch: string | null;

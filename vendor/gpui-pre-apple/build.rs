@@ -64,6 +64,8 @@ mod apple_build {
             "PolychromeSprite".into(),
             "SurfaceInputIndex".into(),
             "SurfaceBounds".into(),
+            // HERDR: A7 rounded native views.
+            "NativeViewBounds".into(),
             "TransformationMatrix".into(),
         ]);
         config.no_includes = true;

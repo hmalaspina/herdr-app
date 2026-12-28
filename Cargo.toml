@@ -108,3 +108,19 @@ opt-level = 2
 # Workspace members are excluded from `"*"`; keep the mod runtime optimized in dev/sandbox builds.
 [profile.dev.package.herdr-shell]
 opt-level = 2
+
+# Web panes: reading the browser cookie stores on macOS (src/web/cookies.rs).
+# Kept apart from the macOS dependencies above as sub-tables of the same target.
+[target.'cfg(target_os = "macos")'.dependencies.rusqlite]
+version = "0.44"
+features = ["bundled"]
+[target.'cfg(target_os = "macos")'.dependencies.security-framework]
+version = "3.7"
+[target.'cfg(target_os = "macos")'.dependencies.pbkdf2]
+version = "0.12"
+[target.'cfg(target_os = "macos")'.dependencies.sha1]
+version = "0.10"
+[target.'cfg(target_os = "macos")'.dependencies.aes]
+version = "0.8"
+[target.'cfg(target_os = "macos")'.dependencies.cbc]
+version = "0.1"

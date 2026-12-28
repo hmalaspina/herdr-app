@@ -1165,6 +1165,13 @@ fn materialize_component(
         | Component::NumberInput(_) => materialize_editor_component(
             runtime, snapshot, arena, component, inherited, parts, window, cx,
         ),
+        // HERDR: embedded native web view; the host provides the engine.
+        Component::WebView(handle) => {
+            let MaterializeParts {
+                refinement, behavior, ..
+            } = *parts;
+            components::webview::webview(runtime, handle, refinement, behavior, window, cx)
+        }
     }
 }
 
@@ -3013,6 +3020,10 @@ fn motion_element_id(
         // HERDR: stable identity across script editor renders.
         Component::Editor(handle) => {
             gpui::ElementId::NamedInteger("gpui-shell-editor".into(), *handle)
+        }
+        // HERDR: stable identity across web view renders.
+        Component::WebView(handle) => {
+            gpui::ElementId::NamedInteger("gpui-shell-webview".into(), *handle)
         }
         Component::NumberInput(handle) => {
             gpui::ElementId::NamedInteger("gpui-shell-number-input".into(), *handle)

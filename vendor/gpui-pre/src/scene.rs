@@ -1249,6 +1249,10 @@ pub struct PaintNativeView {
     /// The color to show where the view has not caught up with these bounds,
     /// or a transparent color for none.
     pub background: Hsla,
+    // HERDR: G14 rounded native views. Outside these corners the scene stays
+    // painted, so a view rounded by its platform shows the scene there.
+    /// The view's corner radii; the scene is only erased inside them.
+    pub corner_radii: Corners<ScaledPixels>,
 }
 
 impl From<PaintNativeView> for Primitive {
@@ -1446,6 +1450,7 @@ mod tests {
             bounds: square(0.),
             content_mask: ContentMask { bounds: square(0.) },
             background: Hsla::default(),
+            corner_radii: Corners::default(),
         });
         scene.insert_primitive(quad(0.));
         // A quad beside the view shares nothing with it, so it isn't held back.
@@ -1466,6 +1471,7 @@ mod tests {
             bounds: square(x),
             content_mask: ContentMask { bounds: square(x) },
             background: Hsla::default(),
+            corner_radii: Corners::default(),
         };
         let first_hitbox = HitboxId::placeholder();
         let second_hitbox = first_hitbox.next();

@@ -513,6 +513,105 @@ Close an overlay (default: the top dialog or popup).
 |---|---|
 | `id` | no |
 
+## `web.open`
+
+Open a web pane hosting the shipped "web" mod, with props {url}: when the target pane (default: the focused one) already shows a web view, reuse it (navigate to url when given, and focus it), unless new is true; otherwise split it in direction ("right" default, or "down"). Bare hosts get https://. For a whole new tab instead: tab.new {mod: "web", props: {url}}.
+
+| Argument | Required |
+|---|---|
+| `url` | no |
+| `pane` | no |
+| `direction` | no |
+| `new` | no |
+
+## `web.navigate`
+
+Navigate a web pane (default: the focused one) to url, normalized (bare hosts get https://). Fails when the pane has no web engine or a cookie import is running there.
+
+| Argument | Required |
+|---|---|
+| `url` | yes |
+| `pane` | no |
+
+## `web.back`
+
+Go back one page in a web pane (default: the focused one); a no-op when there is nowhere to go.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `web.forward`
+
+Go forward one page in a web pane (default: the focused one); a no-op when there is nowhere to go.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `web.reload`
+
+Reload the page of a web pane (default: the focused one).
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `web.external`
+
+Open the page of a web pane (default: the focused one) in the default browser.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `web.eval`
+
+Evaluate js in the page of a web pane (default: the focused one) and reply with the result's string description ("undefined" when the page produced no value). Fails when the pane has no web engine.
+
+| Argument | Required |
+|---|---|
+| `js` | yes |
+| `pane` | no |
+
+## `web.click`
+
+Click the element matching the CSS selector in the page of a web pane (default: the focused one) and reply with the result. Fails when no element matches or the pane has no web engine.
+
+| Argument | Required |
+|---|---|
+| `selector` | yes |
+| `pane` | no |
+
+## `web.screenshot`
+
+Capture a web pane's view (default: the focused one) as a PNG written to path (default: herdr-web-<pane>.png in the app's working directory) and reply with the absolute path. Fails when the pane has no web engine.
+
+| Argument | Required |
+|---|---|
+| `path` | no |
+| `pane` | no |
+
+## `web.state`
+
+Reply with a web pane's state (default: the focused one) as JSON: url, title, loading, can_go_back, can_go_forward. Fails when the pane has no web engine.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `web.cookies.import`
+
+Import session cookies from a browser store into a web pane's engine (default: the focused one) and reply with the injected cookie count, awaited before any navigation there. browser is "chrome", "safari" or "firefox"; profile picks the browser profile (Chrome: a directory name, default "Default"; Firefox: a name or path from profiles.ini; Safari ignores it); domains keeps only cookies whose domain matches an entry (one string or a list); from imports from a copy of the browser folder at that path instead of the real browser directory (Firefox: the profile directory itself when it holds cookies.sqlite, else the base directory profiles.ini discovery runs in; Chrome: the profile directory itself when it holds Network/Cookies or Cookies, else the base directory; Safari: the directory holding Cookies.binarycookies or the file itself) — useful when macOS TCC blocks the real browser folders. The first Chrome import can show a macOS Keychain consent prompt (Chrome Safe Storage). Fails when the pane has no web engine.
+
+| Argument | Required |
+|---|---|
+| `browser` | yes |
+| `profile` | no |
+| `domains` | no |
+| `from` | no |
+| `pane` | no |
+
 ## `app.help`
 
 Toggle the keys dialog.

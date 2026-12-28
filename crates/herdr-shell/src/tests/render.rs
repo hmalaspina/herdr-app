@@ -2387,6 +2387,167 @@ export default class BrandImage extends View {
     draw(&mut context, &view);
 }
 
+/// HERDR: an embedded web view keeps one retained handle across snapshot
+/// rebuilds — the same pane key must not mint a fresh handle per render,
+/// because the host retains its engine by that key — and materializes to a
+/// placeholder when the host installed no web view provider.
+#[gpui::test]
+fn a_web_view_keeps_its_handle_across_renders(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+    let source = r#"
+import { div, View, webview } from "gpui-kit";
+export default class WebPanel extends View {
+  render(cx) { return div().child(webview("pane-1", "https://example.com").size(28)); }
+}
+"#;
+    let view_type = runtime.load_source("web-panel.js", source).expect("load");
+    let window = cx.add_window(|_, _| Empty);
+    let mut context = VisualTestContext::from_window(*window.deref(), cx);
+    let object = context
+        .update(|window, cx| runtime.instantiate(&view_type, window, cx))
+        .expect("instantiate");
+    let first = context
+        .update(|window, cx| runtime.render_to_spec(&object, None, window, cx))
+        .expect("render");
+    assert!(first.contains("webview #"), "{first}");
+    // A rebuild re-runs the script; the same pane key keeps its handle.
+    let second = context
+        .update(|window, cx| runtime.render_to_spec(&object, None, window, cx))
+        .expect("render");
+    let handle = |tree: &str| {
+        tree.split("webview #")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        handle(&first),
+        handle(&second),
+        "one pane key must retain one handle across renders: {first} vs {second}"
+    );
+    // Materialize with no host provider installed: the placeholder draws.
+    let view = context.update(|_, cx| cx.new(|_| ScriptView::new(runtime, object)));
+    draw(&mut context, &view);
+}
+
+/// HERDR: the shipped web panel mod (defaults/mods/web) renders its URL bar
+/// and the retained `webview` element for the pane it discovers through
+/// panes()/focused(), and its mod.json parses with the palette entry that
+/// opens a web pane. The app's `herdr` host module is stubbed with the live
+/// values the panel reads, the way the app installs it.
+#[gpui::test]
+fn the_shipped_web_panel_renders_its_url_bar_and_webview(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults/mods/web");
+    let source = std::fs::read_to_string(folder.join("main.js")).expect("defaults/mods/web/main.js");
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(folder.join("mod.json")).expect("defaults/mods/web/mod.json"),
+    )
+    .expect("the web mod's mod.json parses");
+    assert_eq!(manifest.get("place").and_then(serde_json::Value::as_str), Some("none"));
+    let palette = manifest.get("palette").and_then(serde_json::Value::as_array).expect("a palette list");
+    assert!(
+        palette
+            .iter()
+            .any(|entry| entry.get("command").and_then(serde_json::Value::as_str) == Some("web.open")),
+        "the mod declares the palette entry that opens a web pane: {manifest}"
+    );
+
+    // Withdraw the stubbed module even when an assert panics: test threads
+    // are reused, and a leaked module would refuse its calls in the next test.
+    struct Withdraw;
+    impl Drop for Withdraw {
+        fn drop(&mut self) {
+            crate::clear_exported_modules();
+        }
+    }
+
+    fn obj(pairs: Vec<(&str, HostValue)>) -> HostValue {
+        HostValue::Object(pairs.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
+    }
+    fn text(value: &str) -> HostValue {
+        HostValue::Str(value.to_owned())
+    }
+    fn theme() -> HostValue {
+        obj(vec![
+            ("background", text("#ffffff")),
+            ("chrome", text("#f4f4f4")),
+            ("border", text("#d4d4d4")),
+            ("input", text("#c4c4c4")),
+            ("muted", text("#787878")),
+            ("foreground", text("#181818")),
+            ("hover", text("#e8e8e8")),
+            ("solid", text("#2563eb")),
+            ("solid_foreground", text("#ffffff")),
+            ("dim", text("#989898")),
+            ("accent", text("#2563eb")),
+            ("working", text("#2563eb")),
+        ])
+    }
+    crate::export_module(
+        HostModule::new("herdr")
+            // The app gives a web pane its id in props().
+            .function("props", |_| Ok(obj(vec![("url", text("https://example.com")), ("pane", text("p1"))])))
+            .function("panes", |_| {
+                Ok(HostValue::Array(vec![obj(vec![
+                    ("pane", text("p1")),
+                    ("mod", text("web")),
+                    ("tab", text("tb1")),
+                    ("url", text("https://example.com/")),
+                    ("web", obj(vec![("title", text("Example")), ("loading", HostValue::Bool(false)), ("back", HostValue::Bool(true)), ("forward", HostValue::Bool(false))])),
+                ])]))
+            })
+            .function("theme", |_| Ok(theme()))
+            .function("shared", |_| Ok(HostValue::Null))
+            .function("setShared", |_| Ok(HostValue::Null))
+            .function("keys", |_| Ok(HostValue::Array(Vec::new())))
+            .function("focused", |_| Ok(HostValue::Null))
+            .async_function("nextCommand", |_| Ok(std::future::pending::<Result<HostValue, crate::HostError>>()))
+            .function("run", |_| Ok(HostValue::Null)),
+    )
+    .expect("herdr is not a reserved specifier");
+    let _withdraw = Withdraw;
+
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+    let view_type = runtime.load_source("web.js", &source).expect("load the shipped web panel");
+    let window = cx.add_window(|_, _| Empty);
+    let mut context = VisualTestContext::from_window(*window.deref(), cx);
+    let object = context
+        .update(|window, cx| runtime.instantiate(&view_type, window, cx))
+        .expect("instantiate");
+    let tree = context
+        .update(|window, cx| runtime.render_to_spec(&object, None, window, cx))
+        .expect("render");
+
+    // The webview element, keyed by the pane; with a page shown, the address
+    // bar stays hidden until cmd-g asks for it.
+    assert!(tree.contains("webview #"), "missing the webview element: {tree}");
+    assert!(tree.contains("WebPane"), "missing the key context the bar's keys bind in: {tree}");
+    assert!(!tree.contains("web-bar"), "the bar shows over a page: {tree}");
+    // The pane key reaches the webview record: a second render
+    // keeps the same handle, and materializing draws the placeholder (no
+    // host provider is installed here).
+    let second = context
+        .update(|window, cx| runtime.render_to_spec(&object, None, window, cx))
+        .expect("render again");
+    let handle = |tree: &str| {
+        tree.split("webview #")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        handle(&tree),
+        handle(&second),
+        "one pane key keeps one handle across renders: {tree} vs {second}"
+    );
+    let view = context.update(|_, cx| cx.new(|_| ScriptView::new(runtime, object)));
+    draw(&mut context, &view);
+}
+
 #[gpui::test]
 fn an_external_link_survives_the_script_render(cx: &mut TestAppContext) {
     cx.update(crate::init);
