@@ -163,7 +163,9 @@ pub fn background_updates_allowed() -> bool {
 }
 
 pub fn set_mode(mode: UpdateMode) {
-    UPDATER.set_mode(mode);
+    // Fork build (web panes): an official release must not replace it on its
+    // own, so "automatic" only tells. Installing one by hand still works.
+    UPDATER.set_mode(if mode == UpdateMode::Auto { UpdateMode::Notify } else { mode });
 }
 
 pub fn ready() -> Option<String> {

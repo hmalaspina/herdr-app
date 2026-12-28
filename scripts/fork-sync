@@ -1,0 +1,122 @@
+#!/bin/bash
+# Replays this fork's patches (the web panes) onto an upstream Herdr release,
+# checks them, installs the build and pushes the branch to the fork.
+#
+#   scripts/fork-sync [<upstream ref>] [--no-test] [--no-install] [--no-push]
+#   scripts/fork-sync --continue [...]     after resolving a rebase conflict
+#
+# <upstream ref> defaults to the newest v* tag on origin. The branch is
+# `web` and the fork remote `fork` (FORK_BRANCH, FORK_REMOTE to override).
+# Cargo.lock and THIRD-PARTY-NOTICES live in one last commit,
+# "chore(fork): lockfile and notices", which is dropped before the rebase and
+# regenerated after it, so they never conflict.
+#
+# Installing swaps the binary inside the existing Herdr.app (HERDR_APP, else
+# /Applications/Herdr.app, else ~/Applications/Herdr.app via
+# scripts/install-macos). Quit and reopen Herdr to use it.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+branch=${FORK_BRANCH:-web}
+remote=${FORK_REMOTE:-fork}
+lock_subject="chore(fork): lockfile and notices"
+target="" resume=0 test=1 install=1 push=1
+for arg in "$@"; do
+  case $arg in
+    --continue) resume=1 ;;
+    --no-test) test=0 ;;
+    --no-install) install=0 ;;
+    --no-push) push=0 ;;
+    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "unknown option $arg" >&2; exit 2 ;;
+    *) target=$arg ;;
+  esac
+done
+
+say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
+die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# Zig: the version upstream CI pins (ghostty-sys needs exactly that one).
+zig_version=$(sed -n 's/^ *ZIG_VERSION: *//p' .github/workflows/ci.yml | head -1)
+if [[ -z ${ZIG:-} ]]; then
+  if [[ $(zig version 2>/dev/null) == "$zig_version" ]]; then
+    ZIG=zig
+  else
+    ZIG=$(ls -d "$HOME"/.local/opt/zig-*-"$zig_version"/zig 2>/dev/null | head -1 || true)
+  fi
+fi
+[[ -n ${ZIG:-} && $("$ZIG" version 2>/dev/null) == "$zig_version" ]] ||
+  die "Zig $zig_version is needed: unpack https://ziglang.org/download/ into ~/.local/opt, or set ZIG"
+export ZIG
+export PATH="$HOME/.cargo/bin:$PATH"
+command -v cargo-about >/dev/null || die "cargo-about is needed: cargo install cargo-about --version 0.9.3 --locked"
+
+if [[ $resume == 0 ]]; then
+  [[ $(git rev-parse --abbrev-ref HEAD) == "$branch" ]] || die "check out $branch first"
+  git diff --quiet && git diff --cached --quiet || die "the working tree has changes: commit or stash them"
+  say "Fetching upstream"
+  git fetch origin --tags --prune
+  target=${target:-$(git tag --list 'v*' --sort=-v:refname | grep -v -- '-web$' | head -1)}
+  git rev-parse --verify --quiet "$target^{commit}" >/dev/null || die "no such upstream ref: $target"
+  if [[ $(git log -1 --format=%s) == "$lock_subject" ]]; then
+    git reset --quiet --hard HEAD~1
+  fi
+  say "Replaying $(git rev-list --count "$(git merge-base HEAD "$target")"..HEAD) commits onto $target"
+  git config rerere.enabled true
+  git config rerere.autoupdate true
+  if ! git rebase "$target"; then
+    echo
+    echo "A patch conflicts with $target. Resolve the files above, then:"
+    echo "  git add <files> && git rebase --continue"
+    echo "  scripts/fork-sync --continue $target"
+    echo "(git rerere remembers the resolution for the next time.)"
+    exit 1
+  fi
+else
+  [[ -d .git/rebase-merge || -d .git/rebase-apply ]] && die "the rebase is still going: finish it with git rebase --continue"
+  [[ -n $target ]] || target=$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-web' HEAD)
+fi
+
+say "Lockfile and notices"
+cargo metadata --format-version 1 >/dev/null
+bun scripts/notices.ts
+git add Cargo.lock THIRD-PARTY-NOTICES
+if ! git diff --cached --quiet; then
+  git commit --quiet -m "$lock_subject"
+fi
+
+if [[ $test == 1 ]]; then
+  say "Testing"
+  if ! just test; then
+    echo
+    echo "Tests failed. Check whether they fail on $target alone too; if they do, go on with:"
+    echo "  scripts/fork-sync --continue $target --no-test"
+    exit 1
+  fi
+fi
+
+if [[ $install == 1 ]]; then
+  say "Installing"
+  app=${HERDR_APP:-}
+  [[ -z $app && -d /Applications/Herdr.app ]] && app=/Applications/Herdr.app
+  if [[ -n $app ]]; then
+    cargo build --release --locked
+    # Replace atomically so installing does not interrupt a running Herdr.
+    cp target/release/herdr-app "$app/Contents/MacOS/Herdr.new"
+    mv -f "$app/Contents/MacOS/Herdr.new" "$app/Contents/MacOS/Herdr"
+    codesign --force --sign - "$app"
+    echo "Installed into $app. Quit and reopen Herdr to use it."
+  else
+    bash scripts/install-macos
+  fi
+fi
+
+if [[ $push == 1 ]]; then
+  say "Pushing to $remote"
+  tag="$target-web"
+  git tag -f "$tag" >/dev/null
+  git push --force-with-lease "$remote" "$branch"
+  git push --force "$remote" "refs/tags/$tag"
+fi
+
+say "Done: $branch is on $target"
